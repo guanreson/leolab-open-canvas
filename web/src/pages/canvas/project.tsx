@@ -7,6 +7,17 @@ import { saveAs } from "file-saver";
 import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
 import { requestVideoGeneration, storeGeneratedVideo } from "@/services/api/video";
+import {
+    buildLeoLabCanvasTaskPayload,
+    firstLeoLabCanvasOutput,
+    isLeoLabBridgeAvailable,
+    isLeoLabBridgeMode,
+    isLeoLabCanvasQueued,
+    leoLabQueuedMessage,
+    submitLeoLabCanvasTask,
+    type LeoLabCanvasTaskMode,
+    type LeoLabCanvasTaskResult,
+} from "@/services/leolab-bridge";
 import { DOCS_URL } from "@/constant/env";
 import { defaultConfig, type AiConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { resolveImageUrl, uploadImage, type UploadedImage } from "@/services/image-storage";
@@ -31,7 +42,7 @@ import { CanvasNodeCropDialog, type CanvasImageCropRect } from "@/components/can
 import { CanvasNodeMaskEditDialog, type CanvasImageMaskEditPayload } from "@/components/canvas/canvas-node-mask-edit-dialog";
 import { CanvasNodeSplitDialog, type CanvasImageSplitParams } from "@/components/canvas/canvas-node-split-dialog";
 import { CanvasNodeUpscaleDialog, type CanvasImageUpscaleParams } from "@/components/canvas/canvas-node-upscale-dialog";
-import { buildNodeGenerationContext, buildNodeGenerationInputs, buildNodeResponseMessages, hydrateNodeGenerationContext, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
+import { buildNodeGenerationContext, buildNodeGenerationInputs, buildNodeResponseMessages, hydrateNodeGenerationContext, type NodeGenerationContext, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "@/components/canvas/canvas-node-hover-toolbar";
 import { InfiniteCanvas } from "@/components/canvas/infinite-canvas";
 import { Minimap } from "@/components/canvas/canvas-mini-map";
@@ -306,7 +317,8 @@ function InfiniteCanvasPage() {
     const [assistantClosing, setAssistantClosing] = useState(false);
     const [agentMode, setAgentMode] = useState<CanvasAgentMode>("online");
     const [agentUndoSnapshot, setAgentUndoSnapshot] = useState<CanvasAgentSnapshot | null>(null);
-    const codexAutoConnect = ["new", "recent", "choose"].includes(searchParams.get("mode") || "");
+    const leoLabBridgeMode = isLeoLabBridgeMode();
+    const codexAutoConnect = !leoLabBridgeMode && ["new", "recent", "choose"].includes(searchParams.get("mode") || "");
     const codexCompactAgent = codexAutoConnect && searchParams.has("agentUrl");
     const [titleEditing, setTitleEditing] = useState(false);
     const [titleDraft, setTitleDraft] = useState("");
@@ -431,13 +443,13 @@ function InfiniteCanvasPage() {
     }, [hydrated, navigate, openProject, projectId]);
 
     useEffect(() => {
-        if (!projectLoaded || !["new", "recent", "choose"].includes(searchParams.get("mode") || "")) return;
+        if (!projectLoaded || leoLabBridgeMode || !["new", "recent", "choose"].includes(searchParams.get("mode") || "")) return;
         if (searchParams.has("agentUrl")) {
             setAgentMode("local");
             return;
         }
         openAgent("local");
-    }, [projectLoaded, searchParams]);
+    }, [leoLabBridgeMode, projectLoaded, searchParams]);
 
     useEffect(() => {
         if (!projectLoaded || applyingHistoryRef.current || historyPausedRef.current) return;
@@ -1950,7 +1962,12 @@ function InfiniteCanvasPage() {
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
             const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
+            const useLeoLabBridge = isLeoLabBridgeMode();
+            if (useLeoLabBridge && !isLeoLabBridgeAvailable()) {
+                message.warning("LeoLab Canvas Bridge is not available.");
+                return;
+            }
+            if (!useLeoLabBridge && !isAiConfigReady(generationConfig, generationConfig.model)) {
                 openConfigDialog(true);
                 return;
             }
@@ -2079,13 +2096,40 @@ function InfiniteCanvasPage() {
                     if (count > 1) startGenerationRequest(rootId, nodeId, nodeId, controller);
                     let hasSuccess = false;
                     let hasFailure = false;
+                    let hasQueued = false;
+                    let queuedText = "";
                     await Promise.all(
                         targetIds.map(async (targetId) => {
                             try {
-                                const image = referenceImages.length
-                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, undefined, { signal: controller.signal }).then((items) => items[0])
-                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, { signal: controller.signal }).then((items) => items[0]);
-                                const uploaded = await uploadImage(image.dataUrl);
+                                const image = useLeoLabBridge
+                                    ? await requestLeoLabNodeImage({
+                                          canvasId: projectId,
+                                          nodeId,
+                                          targetNodeId: targetId,
+                                          sourceNodeId: nodeId,
+                                          prompt: effectivePrompt,
+                                          config: { ...generationConfig, count: "1" },
+                                          context: generationContext,
+                                          nodes: nodesRef.current,
+                                          connections: connectionsRef.current,
+                                          metadata: { generationType },
+                                          signal: controller.signal,
+                                      })
+                                    : {
+                                          queued: false as const,
+                                          uploaded: await uploadImage(
+                                              referenceImages.length
+                                                  ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, undefined, { signal: controller.signal }).then((items) => items[0].dataUrl)
+                                                  : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, { signal: controller.signal }).then((items) => items[0].dataUrl),
+                                          ),
+                                      };
+                                if (image.queued) {
+                                    hasQueued = true;
+                                    queuedText = image.message;
+                                    setNodes((prev) => prev.map((node) => (node.id === targetId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: image.message, leoLabTaskId: image.taskId, leoLabTaskStatus: "queued" } } : node)));
+                                    return true;
+                                }
+                                const uploaded = image.uploaded;
                                 const imageSize = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
                                 setNodes((prev) => {
                                     const root = prev.find((node) => node.id === rootId);
@@ -2131,14 +2175,15 @@ function InfiniteCanvasPage() {
                         return;
                     }
                     if (hasFailure) message.error(hasSuccess ? "部分图片生成失败" : "全部图片生成失败");
+                    if (hasQueued && !hasSuccess && !hasFailure) message.info(queuedText || "Submitted to LeoLab queue.");
                     setNodes((prev) =>
                         prev.map((node) =>
                             node.id === nodeId && isConfigNode
-                                ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : "全部图片生成失败" } }
+                                ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : hasQueued ? NODE_STATUS_LOADING : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : hasQueued ? queuedText || "Submitted to LeoLab queue." : "全部图片生成失败" } }
                                 : node.id === nodeId && isEmptyImageNode
-                                  ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : "全部图片生成失败" } }
+                                  ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : hasQueued ? NODE_STATUS_LOADING : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : hasQueued ? queuedText || "Submitted to LeoLab queue." : "全部图片生成失败" } }
                                   : node.id === rootId && !hasSuccess
-                                    ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails: "全部图片生成失败" } }
+                                    ? { ...node, metadata: { ...node.metadata, status: hasQueued ? NODE_STATUS_LOADING : NODE_STATUS_ERROR, errorDetails: hasQueued ? queuedText || "Submitted to LeoLab queue." : "全部图片生成失败" } }
                                     : node,
                         ),
                     );
@@ -2164,9 +2209,31 @@ function InfiniteCanvasPage() {
                     if (!isEmptyVideoNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: videoId }]);
                     const controller = startGenerationRequest(videoId, nodeId, nodeId, runController);
                     try {
-                        const video = await storeGeneratedVideo(await requestVideoGeneration(generationConfig, effectivePrompt, generationContext.referenceImages, generationContext.referenceVideos, generationContext.referenceAudios, { signal: controller.signal }));
-                        const videoSize = fitNodeSize(video.width || spec.width, video.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                        setNodes((prev) => prev.map((node) => (node.id === videoId ? { ...node, width: videoSize.width, height: videoSize.height, position: { x: node.position.x + node.width / 2 - videoSize.width / 2, y: node.position.y + node.height / 2 - videoSize.height / 2 }, metadata: { ...node.metadata, ...videoMetadata(video), prompt: effectivePrompt, model: generationConfig.model, size: generationConfig.size, seconds: generationConfig.videoSeconds, vquality: generationConfig.vquality, generateAudio: generationConfig.videoGenerateAudio, watermark: generationConfig.videoWatermark, references: generationReferenceUrls(generationContext) } } : node)));
+                        const video = useLeoLabBridge
+                            ? await requestLeoLabNodeMedia({
+                                  mode: "video",
+                                  canvasId: projectId,
+                                  nodeId,
+                                  targetNodeId: videoId,
+                                  sourceNodeId: nodeId,
+                                  prompt: effectivePrompt,
+                                  config: generationConfig,
+                                  context: generationContext,
+                                  nodes: nodesRef.current,
+                                  connections: connectionsRef.current,
+                                  signal: controller.signal,
+                              })
+                            : {
+                                  queued: false as const,
+                                  uploaded: await storeGeneratedVideo(await requestVideoGeneration(generationConfig, effectivePrompt, generationContext.referenceImages, generationContext.referenceVideos, generationContext.referenceAudios, { signal: controller.signal })),
+                              };
+                        if (video.queued) {
+                            setNodes((prev) => prev.map((node) => (node.id === videoId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: video.message, leoLabTaskId: video.taskId, leoLabTaskStatus: "queued" } } : node)));
+                            message.info(video.message);
+                            return;
+                        }
+                        const videoSize = fitNodeSize(video.uploaded.width || spec.width, video.uploaded.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
+                        setNodes((prev) => prev.map((node) => (node.id === videoId ? { ...node, width: videoSize.width, height: videoSize.height, position: { x: node.position.x + node.width / 2 - videoSize.width / 2, y: node.position.y + node.height / 2 - videoSize.height / 2 }, metadata: { ...node.metadata, ...videoMetadata(video.uploaded), prompt: effectivePrompt, model: generationConfig.model, size: generationConfig.size, seconds: generationConfig.videoSeconds, vquality: generationConfig.vquality, generateAudio: generationConfig.videoGenerateAudio, watermark: generationConfig.videoWatermark, references: generationReferenceUrls(generationContext) } } : node)));
                     } finally {
                         finishGenerationRequest(videoId, controller);
                     }
@@ -2192,8 +2259,30 @@ function InfiniteCanvasPage() {
                     if (!isEmptyAudioNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: audioId }]);
                     const controller = startGenerationRequest(audioId, nodeId, nodeId, runController);
                     try {
-                        const audio = await storeGeneratedAudio(await requestAudioGeneration(generationConfig, effectivePrompt, { signal: controller.signal }), generationConfig.audioFormat);
-                        setNodes((prev) => prev.map((node) => (node.id === audioId ? { ...node, metadata: { ...node.metadata, ...audioMetadata(audio), prompt: effectivePrompt, ...buildAudioGenerationMetadata(generationConfig) } } : node)));
+                        const audio = useLeoLabBridge
+                            ? await requestLeoLabNodeMedia({
+                                  mode: "audio",
+                                  canvasId: projectId,
+                                  nodeId,
+                                  targetNodeId: audioId,
+                                  sourceNodeId: nodeId,
+                                  prompt: effectivePrompt,
+                                  config: generationConfig,
+                                  context: generationContext,
+                                  nodes: nodesRef.current,
+                                  connections: connectionsRef.current,
+                                  signal: controller.signal,
+                              })
+                            : {
+                                  queued: false as const,
+                                  uploaded: await storeGeneratedAudio(await requestAudioGeneration(generationConfig, effectivePrompt, { signal: controller.signal }), generationConfig.audioFormat),
+                              };
+                        if (audio.queued) {
+                            setNodes((prev) => prev.map((node) => (node.id === audioId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: audio.message, leoLabTaskId: audio.taskId, leoLabTaskStatus: "queued" } } : node)));
+                            message.info(audio.message);
+                            return;
+                        }
+                        setNodes((prev) => prev.map((node) => (node.id === audioId ? { ...node, metadata: { ...node.metadata, ...audioMetadata(audio.uploaded), prompt: effectivePrompt, ...buildAudioGenerationMetadata(generationConfig) } } : node)));
                     } finally {
                         finishGenerationRequest(audioId, controller);
                     }
@@ -2231,22 +2320,48 @@ function InfiniteCanvasPage() {
                 const answers = await Promise.all(
                     textTargetIds.map((targetNodeId) => {
                         let localStreamed = "";
-                        return requestImageQuestion(generationConfig, buildNodeResponseMessages({ ...generationContext, prompt: effectivePrompt }), (text) => {
-                            localStreamed = text;
-                            streamed = text;
-                            if (isConfigNode) return;
-                            setNodes((prev) => prev.map((node) => (node.id === targetNodeId ? { ...node, type: CanvasNodeType.Text, metadata: { ...node.metadata, content: text, status: NODE_STATUS_LOADING } } : node)));
-                        }, { signal: controller.signal }).then((answer) => ({ nodeId: targetNodeId, content: answer || localStreamed })).finally(() => finishGenerationRequest(targetNodeId, controller));
+                        return (
+                            useLeoLabBridge
+                                ? requestLeoLabNodeText({
+                                      canvasId: projectId,
+                                      nodeId,
+                                      targetNodeId,
+                                      sourceNodeId: nodeId,
+                                      prompt: effectivePrompt,
+                                      config: generationConfig,
+                                      context: generationContext,
+                                      nodes: nodesRef.current,
+                                      connections: connectionsRef.current,
+                                      signal: controller.signal,
+                                  })
+                                : requestImageQuestion(generationConfig, buildNodeResponseMessages({ ...generationContext, prompt: effectivePrompt }), (text) => {
+                                      localStreamed = text;
+                                      streamed = text;
+                                      if (isConfigNode) return;
+                                      setNodes((prev) => prev.map((node) => (node.id === targetNodeId ? { ...node, type: CanvasNodeType.Text, metadata: { ...node.metadata, content: text, status: NODE_STATUS_LOADING } } : node)));
+                                  }, { signal: controller.signal }).then((answer) => ({ queued: false as const, content: answer || localStreamed }))
+                        )
+                            .then((result) => ({ nodeId: targetNodeId, ...result }))
+                            .finally(() => finishGenerationRequest(targetNodeId, controller));
                     }),
                 );
                 if (controller.signal.aborted) return;
+                const queuedTextIds = new Set(answers.filter((item) => item.queued).map((item) => item.nodeId));
+                const allTextQueued = queuedTextIds.size > 0 && queuedTextIds.size === textTargetIds.length;
+                answers.forEach((item) => {
+                    if (!item.queued) return;
+                    setNodes((prev) => prev.map((node) => (node.id === item.nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: item.message, leoLabTaskId: item.taskId, leoLabTaskStatus: "queued" } } : node)));
+                });
+                if (allTextQueued) message.info(answers.find((item) => item.queued)?.message || "Submitted to LeoLab queue.");
                 const answerByNodeId = new Map(answers.map((item) => [item.nodeId, item.content]));
                 setNodes((prev) =>
                     prev.map((node) =>
-                        childIds.includes(node.id)
+                        queuedTextIds.has(node.id)
+                            ? node
+                            : childIds.includes(node.id)
                             ? { ...node, metadata: { ...node.metadata, content: answerByNodeId.get(node.id) || streamed, status: NODE_STATUS_SUCCESS } }
                             : node.id === nodeId && isConfigNode
-                              ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } }
+                              ? { ...node, metadata: { ...node.metadata, status: allTextQueued ? NODE_STATUS_LOADING : NODE_STATUS_SUCCESS } }
                               : node.id === nodeId && !editingTextNode
                                 ? { ...node, type: CanvasNodeType.Text, title: prompt.slice(0, 32) || "Generated Text", metadata: { ...node.metadata, content: answerByNodeId.get(node.id) || streamed, status: NODE_STATUS_SUCCESS } }
                                 : node,
@@ -2809,6 +2924,7 @@ function InfiniteCanvasPage() {
                     agentMode={agentMode}
                     onAgentModeChange={setAgentMode}
                     autoConnectLocal={codexAutoConnect}
+                    leoLabBridgeMode={leoLabBridgeMode}
                     closing={assistantClosing}
                     onCollapse={closeAgent}
                 />
@@ -3012,6 +3128,98 @@ function Shortcut({ keys, value }: { keys: string[]; value: string }) {
             <span className="text-right text-sm opacity-55">{value}</span>
         </div>
     );
+}
+
+type LeoLabNodeTaskArgs = {
+    canvasId: string;
+    nodeId: string;
+    targetNodeId?: string;
+    sourceNodeId?: string;
+    mode: LeoLabCanvasTaskMode;
+    prompt: string;
+    config: AiConfig;
+    context: NodeGenerationContext;
+    nodes: CanvasNodeData[];
+    connections: CanvasConnection[];
+    metadata?: Record<string, unknown>;
+    signal?: AbortSignal;
+};
+
+type LeoLabQueuedNodeResult = { queued: true; message: string; taskId?: string; content?: string };
+
+async function requestLeoLabNodeImage(args: Omit<LeoLabNodeTaskArgs, "mode">): Promise<LeoLabQueuedNodeResult | { queued: false; uploaded: UploadedImage }> {
+    const result = await requestLeoLabNodeTask({ ...args, mode: "image" });
+    if (isLeoLabCanvasQueued(result)) return queuedNodeResult(result);
+    const output = firstLeoLabCanvasOutput(result);
+    const source = output.dataUrl || output.url || output.content || result.dataUrl || result.url || result.content;
+    if (!source) throw new Error("LeoLab image task did not return an image URL.");
+    if (!source.startsWith("data:") && !source.startsWith("blob:")) {
+        return {
+            queued: false,
+            uploaded: {
+                url: source,
+                storageKey: output.storageKey || result.storageKey || "",
+                width: output.width || result.width || NODE_DEFAULT_SIZE[CanvasNodeType.Image].width,
+                height: output.height || result.height || NODE_DEFAULT_SIZE[CanvasNodeType.Image].height,
+                bytes: output.bytes || result.bytes || 0,
+                mimeType: output.mimeType || result.mimeType || "image/png",
+            },
+        };
+    }
+    return { queued: false, uploaded: await uploadImage(source) };
+}
+
+async function requestLeoLabNodeMedia(args: LeoLabNodeTaskArgs & { mode: "video" | "audio" }): Promise<LeoLabQueuedNodeResult | { queued: false; uploaded: UploadedFile }> {
+    const result = await requestLeoLabNodeTask(args);
+    if (isLeoLabCanvasQueued(result)) return queuedNodeResult(result);
+    const output = firstLeoLabCanvasOutput(result);
+    const source = output.dataUrl || output.url || output.content || result.dataUrl || result.url || result.content;
+    if (!source) throw new Error(`LeoLab ${args.mode} task did not return a media URL.`);
+    if (source.startsWith("data:") || source.startsWith("blob:")) {
+        return { queued: false, uploaded: await uploadMediaFile(source, args.mode) };
+    }
+    return {
+        queued: false,
+        uploaded: {
+            url: source,
+            storageKey: output.storageKey || result.storageKey || "",
+            bytes: output.bytes || result.bytes || 0,
+            mimeType: output.mimeType || result.mimeType || (args.mode === "video" ? "video/mp4" : "audio/mpeg"),
+            width: output.width || result.width,
+            height: output.height || result.height,
+            durationMs: output.durationMs || result.durationMs,
+        },
+    };
+}
+
+async function requestLeoLabNodeText(args: Omit<LeoLabNodeTaskArgs, "mode">): Promise<LeoLabQueuedNodeResult | { queued: false; content: string }> {
+    const result = await requestLeoLabNodeTask({ ...args, mode: "text" });
+    if (isLeoLabCanvasQueued(result)) return queuedNodeResult(result);
+    const output = firstLeoLabCanvasOutput(result);
+    const content = output.text || output.content || result.text || result.content || "";
+    if (!content.trim()) throw new Error("LeoLab text task did not return content.");
+    return { queued: false, content };
+}
+
+async function requestLeoLabNodeTask(args: LeoLabNodeTaskArgs) {
+    const payload = buildLeoLabCanvasTaskPayload({
+        canvasId: args.canvasId,
+        nodeId: args.nodeId,
+        targetNodeId: args.targetNodeId,
+        sourceNodeId: args.sourceNodeId,
+        mode: args.mode,
+        prompt: args.prompt,
+        config: args.config,
+        context: args.context,
+        nodes: args.nodes,
+        connections: args.connections,
+        metadata: args.metadata,
+    });
+    return submitLeoLabCanvasTask(payload, { signal: args.signal });
+}
+
+function queuedNodeResult(result: LeoLabCanvasTaskResult): LeoLabQueuedNodeResult {
+    return { queued: true, message: leoLabQueuedMessage(result), taskId: result.taskId, content: result.content || result.text || "" };
 }
 
 function imageExtension(dataUrl: string) {

@@ -1,0 +1,93 @@
+---
+title: LeoLab Bridge
+description: Boundary contract for embedding Infinite Canvas inside LeoLab.
+---
+
+# LeoLab Bridge
+
+This fork can run as a standalone open-source canvas, or be embedded by LeoLab as a removable canvas module.
+When embedded, generation must go through `window.leolabCanvasBridge` instead of browser-side API keys.
+
+## Host contract
+
+LeoLab should inject the bridge before the canvas app starts:
+
+```ts
+window.leolabCanvasBridge = {
+  async submitTask(payload, options) {
+    // Forward payload to LeoLab backend/VPS task scheduling.
+    // Do not expose admin tokens or upstream API keys to this web module.
+    return { status: "queued", taskId: "task-id" };
+  },
+};
+```
+
+The canvas enables bridge mode when any of these is true:
+
+- `window.leolabCanvasBridge.submitTask` exists.
+- URL contains `?host=leolab`.
+- URL contains `?bridge=leolab`.
+- URL contains `?leolabBridge=1`.
+
+## Request payload
+
+`submitTask(payload)` receives a sanitized task payload:
+
+- `canvasId`, `nodeId`, `targetNodeId`, `sourceNodeId`
+- `mode`: `text`, `image`, `video`, or `audio`
+- `prompt`
+- `config`: generation settings without `apiKey`; channel keys are replaced by `hasApiKey`
+- `context`: upstream text/image/video/audio reference summary
+- `nodes`: compact canvas nodes; non-text media content is reduced to `hasContent`
+- `connections`: canvas dependency links
+- `metadata`: optional node metadata such as image generation type
+
+The bridge must decide provider, model, quota, auth, queueing, and retry behavior on the LeoLab side.
+The canvas must not call upstream model endpoints directly in bridge mode.
+
+## Response result
+
+The bridge returns one of three statuses:
+
+```ts
+type LeoLabCanvasTaskResult = {
+  status: "completed" | "queued" | "failed";
+  taskId?: string;
+  message?: string;
+  content?: string;
+  text?: string;
+  dataUrl?: string;
+  url?: string;
+  storageKey?: string;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  bytes?: number;
+  durationMs?: number;
+  outputs?: Array<{
+    type?: "text" | "image" | "video" | "audio";
+    content?: string;
+    text?: string;
+    dataUrl?: string;
+    url?: string;
+    storageKey?: string;
+    mimeType?: string;
+    width?: number;
+    height?: number;
+    bytes?: number;
+    durationMs?: number;
+  }>;
+  errorMessage?: string;
+};
+```
+
+For `completed`, the canvas writes the first output back into the target node.
+For `queued`, the node stays in loading state and stores `leoLabTaskId` plus `leoLabTaskStatus: "queued"`.
+For `failed`, the bridge error message is shown on the node.
+
+## Security boundary
+
+- Do not put LeoLab admin tokens, upstream API keys, or key-pool credentials in this module.
+- Do not send Doubao cookies or user secrets to this open canvas module.
+- Treat this module as a UI/workflow surface only; LeoLab remains responsible for membership, quota, provider selection, retries, and task recovery.
+- The module is AGPL-3.0 because it is forked from `basketikun/infinite-canvas`; keep it removable from closed-source LeoLab code.

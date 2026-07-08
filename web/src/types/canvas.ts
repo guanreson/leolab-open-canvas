@@ -56,6 +56,8 @@ export type CanvasNodeMetadata = {
     mimeType?: string;
     bytes?: number;
     durationMs?: number;
+    leoLabTaskId?: string;
+    leoLabTaskStatus?: "queued" | "completed" | "failed";
 };
 
 export type CanvasNodeData = {

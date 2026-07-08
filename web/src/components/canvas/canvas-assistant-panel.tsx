@@ -22,6 +22,7 @@ import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { CanvasNodeType, type CanvasAssistantMessage, type CanvasAssistantReference, type CanvasAssistantSession, type CanvasNodeData } from "@/types/canvas";
 import { useCanvasAgentStore } from "@/stores/canvas/use-canvas-agent-store";
 import { summarizeCanvasAgentOps, type CanvasAgentOp, type CanvasAgentSnapshot } from "@/lib/canvas/canvas-agent-ops";
+import { isLeoLabBridgeAvailable } from "@/services/leolab-bridge";
 
 export const CANVAS_AGENT_PANEL_MOTION_MS = 500;
 const PANEL_MOTION_SECONDS = CANVAS_AGENT_PANEL_MOTION_MS / 1000;
@@ -136,11 +137,12 @@ type CanvasAssistantPanelProps = {
     agentMode: CanvasAgentMode;
     onAgentModeChange: (mode: CanvasAgentMode) => void;
     autoConnectLocal?: boolean;
+    leoLabBridgeMode?: boolean;
     closing: boolean;
     onCollapse: () => void;
 };
 
-export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, sessions, activeSessionId, onSelectNodeIds, onSessionsChange, onApplyOps, canUndoOps, onUndoOps, onPasteImage, agentMode, onAgentModeChange, autoConnectLocal, closing, onCollapse }: CanvasAssistantPanelProps) {
+export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, sessions, activeSessionId, onSelectNodeIds, onSessionsChange, onApplyOps, canUndoOps, onUndoOps, onPasteImage, agentMode, onAgentModeChange, autoConnectLocal, leoLabBridgeMode, closing, onCollapse }: CanvasAssistantPanelProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const user = useUserStore((state) => state.user);
     const effectiveConfig = useEffectiveConfig();
@@ -187,6 +189,7 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
     const allSelectedReferences = useMemo(() => buildAssistantReferences(nodes, selectedNodeIds), [nodes, selectedNodeIds]);
     const selectedReferences = useMemo(() => allSelectedReferences.filter((item) => !removedReferenceIds.has(item.id)), [allSelectedReferences, removedReferenceIds]);
     const iconButtonStyle = { color: theme.node.muted };
+    const bridgeReady = Boolean(leoLabBridgeMode && isLeoLabBridgeAvailable());
 
     useEffect(() => {
         setRemovedReferenceIds(new Set());
@@ -613,6 +616,27 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
         </>
     );
 
+    const bridgeContent = (
+        <div className="thin-scrollbar min-h-0 flex-1 overflow-y-auto px-4 py-4">
+            <div className="rounded-xl border p-4" style={{ borderColor: theme.node.stroke, background: "transparent" }}>
+                <div className="flex items-start gap-3">
+                    <span className="grid size-9 shrink-0 place-items-center rounded-lg border" style={{ borderColor: bridgeReady ? "rgba(22,163,74,.24)" : "rgba(217,119,6,.24)", color: bridgeReady ? "#16a34a" : "#d97706", background: bridgeReady ? "rgba(22,163,74,.04)" : "rgba(217,119,6,.04)" }}>
+                        <Cpu className="size-4" />
+                    </span>
+                    <div className="min-w-0">
+                        <div className="text-sm font-semibold leading-5">LeoLab Bridge</div>
+                        <div className="mt-1 text-sm leading-6" style={{ color: theme.node.muted }}>
+                            {bridgeReady ? "画布生成将由 LeoLab 后台/VPS 统一调度。" : "未检测到宿主 bridge。当前画布可以编辑，但不会直接请求模型或暴露密钥。"}
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div className="mt-4 rounded-xl border p-4 text-sm leading-6" style={{ borderColor: theme.node.stroke, color: theme.node.muted }}>
+                Canvas Assistant 在 LeoLab 模式下只负责组织节点和连线；文本、图片、视频、音频生成都通过主软件 bridge 提交到 LeoLab 后台。
+            </div>
+        </div>
+    );
+
     return (
         <motion.div
             className="flex shrink-0"
@@ -642,17 +666,23 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                         </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
-                        <AgentModeSwitch value={agentMode} theme={theme} onChange={onAgentModeChange} />
-                        <label className="flex items-center gap-1.5 text-xs" style={{ color: theme.node.muted }}>
-                            <Switch size="small" checked={confirmTools} onChange={(confirmTools) => setAgentState({ confirmTools })} />
-                            工具确认
-                        </label>
+                        {!leoLabBridgeMode ? (
+                            <>
+                                <AgentModeSwitch value={agentMode} theme={theme} onChange={onAgentModeChange} />
+                                <label className="flex items-center gap-1.5 text-xs" style={{ color: theme.node.muted }}>
+                                    <Switch size="small" checked={confirmTools} onChange={(confirmTools) => setAgentState({ confirmTools })} />
+                                    工具确认
+                                </label>
+                            </>
+                        ) : null}
                         <Tooltip title="收起对话">
                             <Button type="text" shape="circle" className="!h-8 !w-8 !min-w-8" style={iconButtonStyle} icon={<PanelRightClose className="size-4" />} onClick={collapse} />
                         </Tooltip>
                     </div>
                 </header>
-                {agentMode === "local" ? (
+                {leoLabBridgeMode ? (
+                    bridgeContent
+                ) : agentMode === "local" ? (
                     <CanvasLocalAgentPanel
                         embedded
                         snapshot={snapshot}
