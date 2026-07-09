@@ -103,6 +103,7 @@ const QUALITY_ALIASES: Record<string, string> = {
     "1k": "low",
     "2k": "medium",
     "4k": "high",
+    mid: "medium",
 };
 const DEFAULT_IMAGE_SHORT_SIDE = 1024;
 const IMAGE_SIZE_STEP = 16;
@@ -116,6 +117,14 @@ function normalizeQuality(quality: string) {
     const value = quality.trim().toLowerCase();
     const normalized = QUALITY_ALIASES[value] || value;
     return QUALITY_BASE[normalized] ? normalized : undefined;
+}
+
+function resolveConfigResolutionQuality(config: AiConfig) {
+    return normalizeQuality(config.imageResolution || config.quality || "");
+}
+
+function resolveConfigApiQuality(config: AiConfig) {
+    return normalizeQuality(config.quality || "mid") || "medium";
 }
 
 /** Map "quality + ratio" to an explicit pixel dimension like "3840x2160". */
@@ -619,8 +628,8 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
             throw new Error(readAxiosError(error, "请求失败"));
         }
     }
-    const quality = normalizeQuality(config.quality);
-    const requestSize = resolveRequestSize(quality, config.size);
+    const quality = resolveConfigApiQuality(config);
+    const requestSize = resolveRequestSize(resolveConfigResolutionQuality(config), config.size);
     try {
         const response = await axios.post<ImageApiResponse>(
             aiApiUrl(requestConfig, "/images/generations"),
@@ -657,8 +666,8 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
             throw new Error(readAxiosError(error, "请求失败"));
         }
     }
-    const quality = normalizeQuality(config.quality);
-    const requestSize = resolveRequestSize(quality, config.size);
+    const quality = resolveConfigApiQuality(config);
+    const requestSize = resolveRequestSize(resolveConfigResolutionQuality(config), config.size);
     const formData = new FormData();
     formData.set("model", requestConfig.model);
     formData.set("prompt", withSystemPrompt(requestConfig, requestPrompt));

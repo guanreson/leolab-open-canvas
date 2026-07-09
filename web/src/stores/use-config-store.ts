@@ -3,6 +3,8 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
 
+import { isLeoLabBridgeMode } from "@/services/leolab-bridge";
+
 export type ApiCallFormat = "openai" | "gemini";
 
 export type ModelChannel = {
@@ -40,6 +42,7 @@ export type AiConfig = {
     textModels: string[];
     audioModels: string[];
     quality: string;
+    imageResolution: string;
     size: string;
     count: string;
     canvasImageCount: string;
@@ -58,6 +61,9 @@ export type ModelCapability = "image" | "video" | "text" | "audio";
 const CHANNEL_MODEL_SEPARATOR = "::";
 const OPENAI_BASE_URL = "https://api.openai.com";
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
+export const LEOLAB_CLOUD_CHANNEL_ID = "leolab-cloud";
+export const LEOLAB_CLOUD_BASE_URL = "leolab://cloud-api";
+export const LEOLAB_CLOUD_MODELS = ["gpt-image-2", "seedance-v2-fast", "gpt-5.5", "gpt-4o-mini-tts"];
 
 export const defaultConfig: AiConfig = {
     channelMode: "local",
@@ -93,11 +99,68 @@ export const defaultConfig: AiConfig = {
     videoModels: ["default::grok-imagine-video"],
     textModels: ["default::gpt-5.5"],
     audioModels: ["default::gpt-4o-mini-tts"],
-    quality: "auto",
+    quality: "mid",
+    imageResolution: "standard",
     size: "1:1",
     count: "1",
-    canvasImageCount: "3",
+    canvasImageCount: "1",
 };
+
+export function createLeoLabCloudChannel(): ModelChannel {
+    return createModelChannel({
+        id: LEOLAB_CLOUD_CHANNEL_ID,
+        name: "LeoLab 一键云端",
+        baseUrl: LEOLAB_CLOUD_BASE_URL,
+        apiKey: "",
+        apiFormat: "openai",
+        models: LEOLAB_CLOUD_MODELS,
+    });
+}
+
+export function ensureLeoLabCloudConfig(config: AiConfig): AiConfig {
+    if (!isLeoLabBridgeMode()) return config;
+    const existingChannels = Array.isArray(config.channels) ? config.channels : [];
+    const normalChannels = existingChannels.filter((channel) => channel.id !== LEOLAB_CLOUD_CHANNEL_ID);
+    const channels = [createLeoLabCloudChannel(), ...normalChannels];
+    const models = modelOptionsFromChannels(channels);
+    const imageModel = encodeChannelModel(LEOLAB_CLOUD_CHANNEL_ID, "gpt-image-2");
+    const videoModel = encodeChannelModel(LEOLAB_CLOUD_CHANNEL_ID, "seedance-v2-fast");
+    const textModel = encodeChannelModel(LEOLAB_CLOUD_CHANNEL_ID, "gpt-5.5");
+    const audioModel = encodeChannelModel(LEOLAB_CLOUD_CHANNEL_ID, "gpt-4o-mini-tts");
+    const imageModels = uniqueModelOptions([imageModel, ...(config.imageModels || []).filter((model) => models.includes(model))]);
+    const videoModels = uniqueModelOptions([videoModel, ...(config.videoModels || []).filter((model) => models.includes(model))]);
+    const textModels = uniqueModelOptions([textModel, ...(config.textModels || []).filter((model) => models.includes(model))]);
+    const audioModels = uniqueModelOptions([audioModel, ...(config.audioModels || []).filter((model) => models.includes(model))]);
+    return {
+        ...config,
+        channelMode: "local",
+        canvasImageCount: normalizeLeoLabCanvasImageCount(config.canvasImageCount),
+        channels,
+        models,
+        model: models.includes(config.model) ? config.model : imageModel,
+        imageModel: imageModels.includes(config.imageModel) ? config.imageModel : imageModel,
+        videoModel: videoModels.includes(config.videoModel) ? config.videoModel : videoModel,
+        textModel: textModels.includes(config.textModel) ? config.textModel : textModel,
+        audioModel: audioModels.includes(config.audioModel) ? config.audioModel : audioModel,
+        imageModels,
+        videoModels,
+        textModels,
+        audioModels,
+    };
+}
+
+function normalizeLeoLabCanvasImageCount(value: string) {
+    const count = String(value || defaultConfig.canvasImageCount);
+    if (count !== "3" || typeof window === "undefined") return count;
+    try {
+        const key = "leolab:open-canvas-default-count-migrated";
+        if (window.localStorage.getItem(key) === "1") return count;
+        window.localStorage.setItem(key, "1");
+        return defaultConfig.canvasImageCount;
+    } catch {
+        return defaultConfig.canvasImageCount;
+    }
+}
 
 export const defaultWebdavSyncConfig: WebdavSyncConfig = {
     url: "",
@@ -161,6 +224,7 @@ function modelListKey(capability: ModelCapability) {
 }
 
 function isAiConfigReady(config: AiConfig, model: string) {
+    if (isLeoLabCloudModel(config, model)) return isLeoLabBridgeMode();
     const channel = resolveModelChannel(config, model);
     return Boolean(model.trim() && channel.baseUrl.trim() && channel.apiKey.trim());
 }
@@ -202,33 +266,36 @@ export const useConfigStore = create<ConfigStore>()(
                 if (!Array.isArray(persistedConfig.channels)) config.channels = [];
                 const channels = normalizeChannels(config);
                 const models = modelOptionsFromChannels(channels);
+                const mergedConfig = {
+                    ...config,
+                    channelMode: "local" as const,
+                    apiFormat: normalizeApiFormat(config.apiFormat),
+                    channels,
+                    models,
+                    imageModel: normalizeModelOptionValue(config.imageModel || config.model, channels),
+                    videoModel: normalizeModelOptionValue(config.videoModel || "grok-imagine-video", channels),
+                    textModel: normalizeModelOptionValue(config.textModel || config.model, channels),
+                    audioModel: normalizeModelOptionValue(config.audioModel || defaultConfig.audioModel, channels),
+                    audioVoice: config.audioVoice || defaultConfig.audioVoice,
+                    audioFormat: config.audioFormat || defaultConfig.audioFormat,
+                    audioSpeed: config.audioSpeed || defaultConfig.audioSpeed,
+                    audioInstructions: config.audioInstructions || "",
+                    videoSeconds: config.videoSeconds || "6",
+                    vquality: config.vquality || "720",
+                    videoGenerateAudio: config.videoGenerateAudio || "true",
+                    videoWatermark: config.videoWatermark || "false",
+                    quality: "mid",
+                    imageResolution: normalizeImageResolution(config.imageResolution),
+                    canvasImageCount: config.canvasImageCount || defaultConfig.canvasImageCount,
+                    imageModels: Array.isArray(persistedConfig.imageModels) ? normalizeModelList(config.imageModels, channels) : filterModelsByCapability(models, "image"),
+                    videoModels: Array.isArray(persistedConfig.videoModels) ? normalizeModelList(config.videoModels, channels) : filterModelsByCapability(models, "video"),
+                    textModels: Array.isArray(persistedConfig.textModels) ? normalizeModelList(config.textModels, channels) : filterModelsByCapability(models, "text"),
+                    audioModels: Array.isArray(persistedConfig.audioModels) ? normalizeModelList(config.audioModels, channels) : filterModelsByCapability(models, "audio"),
+                };
                 return {
                     ...current,
                     webdav: { ...defaultWebdavSyncConfig, ...persistedWebdav },
-                    config: {
-                        ...config,
-                        channelMode: "local",
-                        apiFormat: normalizeApiFormat(config.apiFormat),
-                        channels,
-                        models,
-                        imageModel: normalizeModelOptionValue(config.imageModel || config.model, channels),
-                        videoModel: normalizeModelOptionValue(config.videoModel || "grok-imagine-video", channels),
-                        textModel: normalizeModelOptionValue(config.textModel || config.model, channels),
-                        audioModel: normalizeModelOptionValue(config.audioModel || defaultConfig.audioModel, channels),
-                        audioVoice: config.audioVoice || defaultConfig.audioVoice,
-                        audioFormat: config.audioFormat || defaultConfig.audioFormat,
-                        audioSpeed: config.audioSpeed || defaultConfig.audioSpeed,
-                        audioInstructions: config.audioInstructions || "",
-                        videoSeconds: config.videoSeconds || "6",
-                        vquality: config.vquality || "720",
-                        videoGenerateAudio: config.videoGenerateAudio || "true",
-                        videoWatermark: config.videoWatermark || "false",
-                        canvasImageCount: config.canvasImageCount || "3",
-                        imageModels: Array.isArray(persistedConfig.imageModels) ? normalizeModelList(config.imageModels, channels) : filterModelsByCapability(models, "image"),
-                        videoModels: Array.isArray(persistedConfig.videoModels) ? normalizeModelList(config.videoModels, channels) : filterModelsByCapability(models, "video"),
-                        textModels: Array.isArray(persistedConfig.textModels) ? normalizeModelList(config.textModels, channels) : filterModelsByCapability(models, "text"),
-                        audioModels: Array.isArray(persistedConfig.audioModels) ? normalizeModelList(config.audioModels, channels) : filterModelsByCapability(models, "audio"),
-                    },
+                    config: ensureLeoLabCloudConfig(mergedConfig),
                 };
             },
         },
@@ -244,7 +311,7 @@ function normalizeModelList(models: string[], channels: ModelChannel[]) {
 
 export function useEffectiveConfig() {
     const config = useConfigStore((state) => state.config);
-    return useMemo(() => ({ ...config, channelMode: "local" as const }), [config]);
+    return useMemo(() => ensureLeoLabCloudConfig({ ...config, channelMode: "local" as const }), [config]);
 }
 
 export function createModelChannel(channel?: Partial<ModelChannel>): ModelChannel {
@@ -307,6 +374,14 @@ export function resolveModelChannel(config: AiConfig, value: string) {
     return matched || config.channels[0] || createModelChannel({ id: "default", name: "默认渠道", baseUrl: config.baseUrl, apiKey: config.apiKey, apiFormat: config.apiFormat, models: config.models.map(modelOptionName) });
 }
 
+export function isLeoLabCloudChannel(channel?: Pick<ModelChannel, "id" | "baseUrl"> | null) {
+    return Boolean(channel && (channel.id === LEOLAB_CLOUD_CHANNEL_ID || channel.baseUrl === LEOLAB_CLOUD_BASE_URL));
+}
+
+export function isLeoLabCloudModel(config: AiConfig, value: string) {
+    return isLeoLabCloudChannel(resolveModelChannel(config, value || config.model));
+}
+
 export function resolveModelRequestConfig(config: AiConfig, value: string) {
     const channel = resolveModelChannel(config, value);
     return {
@@ -356,6 +431,13 @@ export function defaultBaseUrlForApiFormat(apiFormat: ApiCallFormat) {
 
 function normalizeApiFormat(apiFormat: unknown): ApiCallFormat {
     return apiFormat === "gemini" ? "gemini" : "openai";
+}
+
+function normalizeImageResolution(value: unknown) {
+    const normalized = String(value || "").trim().toLowerCase();
+    if (normalized === "4k") return "4k";
+    if (normalized === "2k") return "2k";
+    return defaultConfig.imageResolution;
 }
 
 function uniqueRawModels(models: string[]) {
