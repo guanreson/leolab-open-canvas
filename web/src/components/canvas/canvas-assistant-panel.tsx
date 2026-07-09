@@ -16,7 +16,7 @@ import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { DiaTextReveal } from "@/components/ui/dia-text-reveal";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { CanvasPromptLibrary } from "./canvas-prompt-library";
-import { AgentChatComposer, AgentChatMessage, AgentModeSwitch, AgentPanelTabs, AgentWorkingMessage, type CanvasAgentChatMessage, type CanvasAgentMode } from "./canvas-agent-chat-ui";
+import { AgentChatComposer, AgentChatMessage, AgentPanelTabs, AgentWorkingMessage, type CanvasAgentChatMessage } from "./canvas-agent-chat-ui";
 import { CanvasLocalAgentPanel } from "./canvas-local-agent-panel";
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { CanvasNodeType, type CanvasAssistantMessage, type CanvasAssistantReference, type CanvasAssistantSession, type CanvasNodeData } from "@/types/canvas";
@@ -135,15 +135,13 @@ type CanvasAssistantPanelProps = {
     canUndoOps: boolean;
     onUndoOps: () => CanvasAgentSnapshot | null;
     onPasteImage: (file: File) => void;
-    agentMode: CanvasAgentMode;
-    onAgentModeChange: (mode: CanvasAgentMode) => void;
     autoConnectLocal?: boolean;
     leoLabBridgeMode?: boolean;
     closing: boolean;
     onCollapse: () => void;
 };
 
-export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, sessions, activeSessionId, onSelectNodeIds, onSessionsChange, onApplyOps, canUndoOps, onUndoOps, onPasteImage, agentMode, onAgentModeChange, autoConnectLocal, leoLabBridgeMode, closing, onCollapse }: CanvasAssistantPanelProps) {
+export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, sessions, activeSessionId, onSelectNodeIds, onSessionsChange, onApplyOps, canUndoOps, onUndoOps, onPasteImage, autoConnectLocal, leoLabBridgeMode, closing, onCollapse }: CanvasAssistantPanelProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const user = useUserStore((state) => state.user);
     const effectiveConfig = useEffectiveConfig();
@@ -668,13 +666,10 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
                         {!leoLabBridgeMode ? (
-                            <>
-                                <AgentModeSwitch value={agentMode} theme={theme} onChange={onAgentModeChange} />
-                                <label className="flex items-center gap-1.5 text-xs" style={{ color: theme.node.muted }}>
-                                    <Switch size="small" checked={confirmTools} onChange={(confirmTools) => setAgentState({ confirmTools })} />
-                                    工具确认
-                                </label>
-                            </>
+                            <label className="flex items-center gap-1.5 text-xs" style={{ color: theme.node.muted }}>
+                                <Switch size="small" checked={confirmTools} onChange={(confirmTools) => setAgentState({ confirmTools })} />
+                                工具确认
+                            </label>
                         ) : null}
                         <Tooltip title="收起对话">
                             <Button type="text" shape="circle" className="!h-8 !w-8 !min-w-8" style={iconButtonStyle} icon={<PanelRightClose className="size-4" />} onClick={collapse} />
@@ -683,7 +678,7 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                 </header>
                 {leoLabBridgeMode ? (
                     bridgeContent
-                ) : agentMode === "local" ? (
+                ) : (
                     <CanvasLocalAgentPanel
                         embedded
                         snapshot={snapshot}
@@ -692,8 +687,6 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                         onUndoOps={onUndoOps}
                         autoConnect={autoConnectLocal}
                     />
-                ) : (
-                    onlineContent
                 )}
             </motion.aside>
         </motion.div>
