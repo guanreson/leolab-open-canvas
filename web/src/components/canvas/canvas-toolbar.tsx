@@ -1,11 +1,15 @@
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
 import { useRef, useState } from "react";
 import { Button, Segmented, Switch } from "antd";
-import { CircleDot, Eraser, FolderOpen, Grid2x2, Hand, Image as ImageIcon, Info, Moon, Music2, Palette, Redo2, Settings2, Square, Sun, Trash2, Type, Undo2, Upload, Video } from "lucide-react";
+import { Boxes, CircleDot, Eraser, FolderOpen, Grid2x2, Hand, Image as ImageIcon, Info, Moon, Music2, Palette, Redo2, Settings2, Square, Sun, Trash2, Type, Undo2, Upload, Video } from "lucide-react";
 
 import { canvasThemes, type CanvasBackgroundMode, type CanvasColorTheme, type CanvasTheme } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
+import { CanvasPluginToolbarMenu } from "@/components/canvas/canvas-plugin-toolbar-menu";
+import { LEOLAB_CUSTOM_NODE_DEFINITIONS, type LeoLabCustomNodeDefinition } from "@/custom/leolab-canvas-node-registry";
+import type { CanvasExternalNodeDefinition, CanvasExternalPluginDescriptor } from "@/services/canvas-plugin-bridge";
+import type { LeoLabCustomNodeKind } from "@/types/canvas";
 
 export function CanvasToolbar({
     selectedCount,
@@ -17,6 +21,7 @@ export function CanvasToolbar({
     onAddVideo,
     onAddAudio,
     onAddText,
+    onAddCustomNode,
     onAddConfig,
     onUndo,
     onRedo,
@@ -27,6 +32,11 @@ export function CanvasToolbar({
     onBackgroundModeChange,
     onShowImageInfoChange,
     onOpenMyAssets,
+    externalPlugins = [],
+    externalPluginDefinitions = [],
+    onToggleExternalPlugin,
+    onAddExternalPluginNode,
+    onOpenExternalPluginSettings,
 }: {
     selectedCount: number;
     canUndo: boolean;
@@ -37,6 +47,7 @@ export function CanvasToolbar({
     onAddVideo: () => void;
     onAddAudio: () => void;
     onAddText: () => void;
+    onAddCustomNode: (kind: LeoLabCustomNodeKind) => void;
     onAddConfig: () => void;
     onUndo: () => void;
     onRedo: () => void;
@@ -47,6 +58,11 @@ export function CanvasToolbar({
     onBackgroundModeChange: (mode: CanvasBackgroundMode) => void;
     onShowImageInfoChange: (show: boolean) => void;
     onOpenMyAssets: () => void;
+    externalPlugins?: CanvasExternalPluginDescriptor[];
+    externalPluginDefinitions?: CanvasExternalNodeDefinition[];
+    onToggleExternalPlugin?: (pluginId: string, enabled: boolean) => void;
+    onAddExternalPluginNode?: (definition: CanvasExternalNodeDefinition) => void;
+    onOpenExternalPluginSettings?: (pluginId: string) => void;
 }) {
     const wrapRef = useRef<HTMLDivElement>(null);
     const colorTheme = useThemeStore((state) => state.theme);
@@ -78,6 +94,22 @@ export function CanvasToolbar({
                 <ToolbarButton id="tool-text" label="文本" hovered={hovered} hoverStyle={hoverStyle} wrapRef={wrapRef} onTipX={setTipX} onHover={setHovered} onClick={onAddText}>
                     <Type className="size-4.5" />
                 </ToolbarButton>
+                {LEOLAB_CUSTOM_NODE_DEFINITIONS.map((definition) => (
+                    <ToolbarButton
+                        key={definition.kind}
+                        id={`tool-custom-${definition.kind}`}
+                        label={definition.toolbarLabel}
+                        hovered={hovered}
+                        hoverStyle={hoverStyle}
+                        wrapRef={wrapRef}
+                        onTipX={setTipX}
+                        onHover={setHovered}
+                        onClick={() => onAddCustomNode(definition.kind)}
+                    >
+                        {customNodeIcon(definition)}
+                    </ToolbarButton>
+                ))}
+                {onToggleExternalPlugin && onAddExternalPluginNode && onOpenExternalPluginSettings ? <CanvasPluginToolbarMenu plugins={externalPlugins} definitions={externalPluginDefinitions} onTogglePlugin={onToggleExternalPlugin} onAddNode={onAddExternalPluginNode} onOpenSettings={onOpenExternalPluginSettings} /> : null}
                 <ToolbarButton id="tool-image" label="图片" hovered={hovered} hoverStyle={hoverStyle} wrapRef={wrapRef} onTipX={setTipX} onHover={setHovered} onClick={onAddImage}>
                     <ImageIcon className="size-4.5" />
                 </ToolbarButton>
@@ -277,6 +309,8 @@ function toolLabel(id: string) {
     if (id === "tool-undo") return "撤销";
     if (id === "tool-redo") return "重做";
     if (id === "tool-text") return "文本";
+    const customDefinition = LEOLAB_CUSTOM_NODE_DEFINITIONS.find((definition) => id === `tool-custom-${definition.kind}`);
+    if (customDefinition) return customDefinition.toolbarLabel;
     if (id === "tool-image") return "图片";
     if (id === "tool-video") return "视频";
     if (id === "tool-audio") return "音频";
@@ -287,6 +321,10 @@ function toolLabel(id: string) {
     if (id === "tool-delete") return "删除选中";
     if (id === "tool-clear") return "清空画布";
     return "";
+}
+
+function customNodeIcon(definition: LeoLabCustomNodeDefinition) {
+    return <Boxes className="size-4.5" />;
 }
 
 function getTipX(wrap: HTMLDivElement | null, target: HTMLElement) {

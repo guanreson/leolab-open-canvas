@@ -62,6 +62,7 @@ export type LeoLabCanvasTaskResult = {
 export type LeoLabCanvasBridge = {
     submitTask: (payload: LeoLabCanvasTaskPayload, options?: { signal?: AbortSignal }) => Promise<LeoLabCanvasTaskResult> | LeoLabCanvasTaskResult;
     getDefaults?: (mode?: LeoLabCanvasTaskMode) => Promise<Record<string, unknown>> | Record<string, unknown>;
+    returnHome?: () => Promise<unknown> | unknown;
 };
 
 declare global {

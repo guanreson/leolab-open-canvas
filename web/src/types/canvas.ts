@@ -17,9 +17,30 @@ export enum CanvasNodeType {
     Audio = "audio",
 }
 
+export type LeoLabCustomNodeKind = "asset_allocation";
+export type LeoLabAssetAllocationKind = "character" | "scene" | "prop";
 export type CanvasNodeStatus = "idle" | "success" | "loading" | "error";
+export type CanvasPluginNodeStatus = "waiting" | "running" | "success" | "failed" | "paused" | "cancelled";
 export type CanvasGenerationMode = "text" | "image" | "video" | "audio";
 export type CanvasImageGenerationType = "generation" | "edit";
+
+export type CanvasExternalPluginNodeSnapshot = {
+    pluginId: string;
+    pluginVersion: string;
+    nodeType: string;
+    nodeSchemaVersion: number;
+    nodeConfig: Record<string, unknown>;
+    nodeInput: unknown;
+    nodeOutput: unknown;
+    workflowVersion: string;
+    status: CanvasPluginNodeStatus;
+    runId?: string;
+    taskRunId?: string;
+    taskId?: string;
+    taskStatus?: "queued" | "running" | "completed" | "failed" | "paused" | "cancelled";
+    taskProgress?: number;
+    errorMessage?: string;
+};
 
 export type CanvasNodeMetadata = {
     content?: string;
@@ -59,6 +80,11 @@ export type CanvasNodeMetadata = {
     durationMs?: number;
     leoLabTaskId?: string;
     leoLabTaskStatus?: "queued" | "completed" | "failed";
+    customNodeKind?: LeoLabCustomNodeKind;
+    customNodeVersion?: number;
+    customNodeLabel?: string;
+    assetAllocationKinds?: LeoLabAssetAllocationKind[];
+    externalPlugin?: CanvasExternalPluginNodeSnapshot;
 };
 
 export type CanvasNodeData = {

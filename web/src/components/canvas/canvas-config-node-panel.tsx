@@ -1,15 +1,16 @@
 import type { CSSProperties } from "react";
-import { Image as ImageIcon, LoaderCircle, MessageSquare, Music2, Play, Settings2, Square, Video } from "lucide-react";
+import { Boxes, Check, Image as ImageIcon, LoaderCircle, MessageSquare, Music2, Play, Settings2, Square, Video } from "lucide-react";
 import { Button, Segmented } from "antd";
 
 import { ModelPicker } from "@/components/model-picker";
+import { buildLeoLabAssetAllocationPrompt, LEOLAB_ASSET_ALLOCATION_KIND_OPTIONS, normalizeAssetAllocationKinds } from "@/custom/leolab-canvas-node-registry";
 import { defaultConfig, modelMatchesCapability, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasImageSettingsPopover } from "./canvas-image-settings-popover";
 import { CanvasAudioSettingsPopover, type CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
 import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
-import type { CanvasGenerationMode, CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
+import type { CanvasGenerationMode, CanvasNodeData, CanvasNodeMetadata, LeoLabAssetAllocationKind } from "@/types/canvas";
 
 type CanvasConfigNodePanelProps = {
     node: CanvasNodeData;
@@ -25,6 +26,9 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
     const globalConfig = useEffectiveConfig();
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    if (node.metadata?.customNodeKind === "asset_allocation") {
+        return <CanvasAssetAllocationConfigPanel node={node} isRunning={isRunning} inputSummary={inputSummary} onConfigChange={onConfigChange} onGenerate={onGenerate} onStop={onStop} globalConfig={globalConfig} openConfigDialog={openConfigDialog} theme={theme} />;
+    }
     const mode = node.metadata?.generationMode || "image";
     const config = buildNodeConfig(globalConfig, node, mode);
     const chipStyle = { background: theme.node.fill, borderColor: theme.node.stroke, color: theme.node.text };
@@ -104,6 +108,104 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
                 ) : mode === "audio" ? (
                     <CanvasAudioSettingsPopover config={config} placement="topRight" buttonClassName="canvas-compact-control !h-10 !w-full !justify-start !rounded-lg !px-2" onConfigChange={(key, value) => onConfigChange(node.id, audioConfigPatch(key, value))} />
                 ) : null}
+            </div>
+
+            <Button
+                type="primary"
+                className="mt-auto !h-9 !w-full !cursor-pointer !rounded-lg"
+                danger={isRunning}
+                disabled={!isRunning && !canGenerate}
+                onMouseDown={(event) => event.stopPropagation()}
+                onClick={() => (isRunning ? onStop(node.id) : onGenerate(node.id))}
+            >
+                <span className="inline-flex items-center gap-1.5">
+                    {isRunning ? (
+                        <>
+                            <LoaderCircle className="size-4 animate-spin" />
+                            <Square className="size-3.5 fill-current" />
+                            <span>停止</span>
+                        </>
+                    ) : (
+                        <>
+                            <Play className="size-4" />
+                            <span>开始生成</span>
+                        </>
+                    )}
+                </span>
+            </Button>
+        </div>
+    );
+}
+
+function CanvasAssetAllocationConfigPanel({
+    node,
+    isRunning,
+    inputSummary,
+    onConfigChange,
+    onGenerate,
+    onStop,
+    globalConfig,
+    openConfigDialog,
+    theme,
+}: Pick<CanvasConfigNodePanelProps, "node" | "isRunning" | "inputSummary" | "onConfigChange" | "onGenerate" | "onStop"> & {
+    globalConfig: AiConfig;
+    openConfigDialog: (open?: boolean) => void;
+    theme: (typeof canvasThemes)[keyof typeof canvasThemes];
+}) {
+    const selectedKinds = normalizeAssetAllocationKinds(node.metadata?.assetAllocationKinds);
+    const chipStyle = { background: theme.node.fill, borderColor: theme.node.stroke, color: theme.node.text };
+    const config = buildNodeConfig(globalConfig, { ...node, metadata: { ...node.metadata, generationMode: "text" } }, "text");
+    const canGenerate = inputSummary.textCount > 0 && selectedKinds.length > 0;
+
+    const updateKinds = (kind: LeoLabAssetAllocationKind) => {
+        const next = selectedKinds.includes(kind) ? selectedKinds.filter((item) => item !== kind) : [...selectedKinds, kind];
+        const normalized = normalizeAssetAllocationKinds(next);
+        onConfigChange(node.id, {
+            assetAllocationKinds: normalized,
+            generationMode: "text",
+            prompt: buildLeoLabAssetAllocationPrompt(normalized),
+        });
+    };
+
+    return (
+        <div className="flex h-full w-full cursor-move flex-col px-3 pb-3 pt-7 text-sm" style={{ color: theme.node.text }} onWheel={(event) => event.stopPropagation()}>
+            <div className="mb-2 flex items-center justify-between gap-3">
+                <div className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold">
+                    <Boxes className="size-4" />
+                    <span>分配配置</span>
+                </div>
+                <InputChip label="上游文本" value={`${inputSummary.textCount} 个`} style={chipStyle} />
+            </div>
+
+            <div className="mb-2 grid cursor-default grid-cols-3 gap-1.5" onMouseDown={(event) => event.stopPropagation()}>
+                {LEOLAB_ASSET_ALLOCATION_KIND_OPTIONS.map((option) => {
+                    const active = selectedKinds.includes(option.value);
+                    return (
+                        <button
+                            key={option.value}
+                            type="button"
+                            className="flex h-10 items-center justify-center gap-1 rounded-lg border px-2 text-xs font-medium transition"
+                            style={{
+                                background: active ? theme.toolbar.activeBg : theme.node.fill,
+                                borderColor: active ? theme.node.activeStroke : theme.node.stroke,
+                                color: active ? theme.toolbar.activeText : theme.node.text,
+                            }}
+                            title={option.description}
+                            onClick={() => updateKinds(option.value)}
+                        >
+                            {active ? <Check className="size-3.5" /> : null}
+                            <span>{option.label}</span>
+                        </button>
+                    );
+                })}
+            </div>
+
+            <div className="mb-2 cursor-default" onMouseDown={(event) => event.stopPropagation()}>
+                <ModelPicker className="canvas-compact-control h-10" config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model, generationMode: "text" })} capability="text" onMissingConfig={() => openConfigDialog(true)} fullWidth />
+            </div>
+
+            <div className="mb-2 rounded-lg border px-2 py-1.5 text-[11px] leading-4" style={chipStyle}>
+                连接上游故事文本后，勾选需要的资产类型；未勾选的类型不会输出。
             </div>
 
             <Button

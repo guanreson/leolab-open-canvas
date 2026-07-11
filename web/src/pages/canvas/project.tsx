@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent as ReactChangeEvent, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { BookOpen, Bot, Home, ImageIcon, Images, List, Menu, Music2, Plus, Redo2, Settings2, Trash2, Undo2, Upload, Video } from "lucide-react";
+import { ArrowLeft, BookOpen, Boxes, Home, ImageIcon, Images, List, Menu, Music2, Plus, Redo2, Settings2, Trash2, Undo2, Upload, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 
 import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
@@ -52,6 +52,20 @@ import { CanvasToolbar } from "@/components/canvas/canvas-toolbar";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { CanvasZoomControls } from "@/components/canvas/canvas-zoom-controls";
 import { CanvasLocalAgentPanel } from "@/components/canvas/canvas-local-agent-panel";
+import { CanvasExternalPluginNode } from "@/components/canvas/canvas-external-plugin-node";
+import { CanvasPluginSettingsDialog } from "@/components/canvas/canvas-plugin-settings-dialog";
+import { buildLeoLabAssetAllocationPrompt, createLeoLabCustomNode, LEOLAB_ASSET_ALLOCATION_KIND_OPTIONS, LEOLAB_CUSTOM_NODE_DEFINITIONS, normalizeAssetAllocationKinds } from "@/custom/leolab-canvas-node-registry";
+import {
+    createCanvasExternalPluginNode,
+    executeCanvasExternalPluginNode,
+    loadCanvasExternalPluginWorkflows,
+    loadCanvasExternalPlugins,
+    runCanvasExternalTaskAction,
+    saveCanvasExternalPluginWorkflows,
+    type CanvasExternalNodeDefinition,
+    type CanvasExternalPluginDescriptor,
+    type CanvasExternalVideoTask,
+} from "@/services/canvas-plugin-bridge";
 import { useCanvasAgentStore } from "@/stores/canvas/use-canvas-agent-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { applyCanvasAgentOps, type CanvasAgentOp, type CanvasAgentSnapshot } from "@/lib/canvas/canvas-agent-ops";
@@ -61,11 +75,14 @@ import {
     type CanvasAssistantImage,
     type CanvasAssistantSession,
     type CanvasConnection,
+    type CanvasExternalPluginNodeSnapshot,
     type CanvasImageGenerationType,
+    type LeoLabAssetAllocationKind,
     type CanvasNodeData,
     type CanvasNodeMetadata,
     type ConnectionHandle,
     type ContextMenuState,
+    type LeoLabCustomNodeKind,
     type Position,
     type SelectionBox,
     type ViewportTransform,
@@ -102,6 +119,12 @@ type CanvasGenerationRequest = {
     controller: AbortController;
 };
 
+type LeoLabAssetAllocationBlock = {
+    kind: LeoLabAssetAllocationKind;
+    title: string;
+    content: string;
+};
+
 const VIDEO_NODE_MAX_WIDTH = 420;
 const VIDEO_NODE_MAX_HEIGHT = 420;
 const CONNECTION_HANDLE_HIT_RADIUS = 40;
@@ -110,6 +133,11 @@ const NODE_STATUS_IDLE = "idle" as const;
 const NODE_STATUS_LOADING = "loading" as const;
 const NODE_STATUS_SUCCESS = "success" as const;
 const NODE_STATUS_ERROR = "error" as const;
+const LEOLAB_ASSET_LABELS: Record<LeoLabAssetAllocationKind, string> = {
+    character: "\u89d2\u8272",
+    scene: "\u573a\u666f",
+    prop: "\u9053\u5177",
+};
 const IMAGE_PROMPT_REVERSE_PRESET = `请根据参考图片反推一段适合用于 AI 生图的提示词。
 
 要求：
@@ -182,11 +210,21 @@ function CanvasRefreshShell() {
     );
 }
 
-function ConnectionCreateMenu({ pending, onCreate, onClose }: { pending: PendingConnectionCreate; onCreate: (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio) => void; onClose: () => void }) {
+function ConnectionCreateMenu({
+    pending,
+    onCreate,
+    onCreateCustom,
+    onClose,
+}: {
+    pending: PendingConnectionCreate;
+    onCreate: (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio) => void;
+    onCreateCustom: (kind: LeoLabCustomNodeKind) => void;
+    onClose: () => void;
+}) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     return (
         <div
-            className="absolute z-[120] w-[300px] rounded-[18px] border p-3 shadow-2xl backdrop-blur"
+            className="absolute z-[120] w-[340px] rounded-[18px] border p-3 shadow-2xl backdrop-blur"
             data-connection-create-menu
             style={{ left: pending.position.x, top: pending.position.y, background: theme.node.panel, borderColor: theme.node.stroke, color: theme.node.text }}
             onMouseDown={(event) => event.stopPropagation()}
@@ -202,6 +240,9 @@ function ConnectionCreateMenu({ pending, onCreate, onClose }: { pending: Pending
             </div>
             <div className="grid gap-1">
                 <ConnectionCreateOption theme={theme} icon={<List className="size-5" />} title="文本生成" description="脚本、广告词、品牌文案" onClick={() => onCreate(CanvasNodeType.Text)} />
+                {LEOLAB_CUSTOM_NODE_DEFINITIONS.map((definition) => (
+                    <ConnectionCreateOption key={definition.kind} theme={theme} icon={customConnectionIcon(definition.kind)} title={definition.toolbarLabel} description={definition.description} onClick={() => onCreateCustom(definition.kind)} />
+                ))}
                 <ConnectionCreateOption theme={theme} icon={<ImageIcon className="size-5" />} title="图片生成" onClick={() => onCreate(CanvasNodeType.Image)} />
                 <ConnectionCreateOption theme={theme} icon={<Video className="size-5" />} title="视频生成" onClick={() => onCreate(CanvasNodeType.Video)} />
                 <ConnectionCreateOption theme={theme} icon={<Music2 className="size-5" />} title="音频参考" onClick={() => onCreate(CanvasNodeType.Audio)} />
@@ -211,15 +252,23 @@ function ConnectionCreateMenu({ pending, onCreate, onClose }: { pending: Pending
     );
 }
 
+function customConnectionIcon(kind: LeoLabCustomNodeKind) {
+    return <Boxes className="size-5" />;
+}
+
 function ConnectionCreateOption({ theme, icon, title, description, onClick }: { theme: (typeof canvasThemes)[keyof typeof canvasThemes]; icon: React.ReactNode; title: string; description?: string; onClick?: () => void }) {
     return (
-        <button type="button" className="flex h-16 w-full cursor-pointer items-center gap-3 rounded-2xl px-3 text-left transition" style={{ color: theme.node.text }} onClick={onClick} onMouseEnter={(event) => (event.currentTarget.style.background = theme.node.fill)} onMouseLeave={(event) => (event.currentTarget.style.background = "transparent")}>
+        <button type="button" className="flex min-h-16 w-full cursor-pointer items-center gap-3 rounded-2xl px-3 py-2 text-left transition" style={{ color: theme.node.text }} onClick={onClick} onMouseEnter={(event) => (event.currentTarget.style.background = theme.node.fill)} onMouseLeave={(event) => (event.currentTarget.style.background = "transparent")}>
             <span className="grid size-11 shrink-0 place-items-center rounded-xl" style={{ background: theme.node.fill, color: theme.node.muted }}>
                 {icon}
             </span>
             <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-2 text-base font-semibold leading-5">{title}</span>
-                {description ? <span className="mt-1 block truncate text-sm" style={{ color: theme.node.muted }}>{description}</span> : null}
+                <span className="flex items-center gap-2 text-[15px] font-semibold leading-5">{title}</span>
+                {description ? (
+                    <span className="mt-1 block whitespace-normal break-words text-[13px] leading-4" style={{ color: theme.node.muted }}>
+                        {description}
+                    </span>
+                ) : null}
             </span>
         </button>
     );
@@ -231,9 +280,6 @@ function InfiniteCanvasPage() {
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
     const projectId = params.id || "";
-    const localAgentConnected = useCanvasAgentStore((state) => state.connected);
-    const localAgentActivity = useCanvasAgentStore((state) => state.activity);
-    const localAgentEnabled = useCanvasAgentStore((state) => state.enabled);
     const containerRef = useRef<HTMLDivElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
     const uploadTargetRef = useRef<{ nodeId?: string; position?: Position } | null>(null);
@@ -242,6 +288,7 @@ function InfiniteCanvasPage() {
     const lastHistoryRef = useRef<CanvasHistoryEntry | null>(null);
     const historyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const viewportSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const externalWorkflowSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const applyingHistoryRef = useRef(false);
     const historyPausedRef = useRef(false);
     const didInitialCenterRef = useRef(false);
@@ -324,6 +371,12 @@ function InfiniteCanvasPage() {
     const [collapsingBatchIds, setCollapsingBatchIds] = useState<Set<string>>(new Set());
     const [openingBatchIds, setOpeningBatchIds] = useState<Set<string>>(new Set());
     const [isNodeDragging, setIsNodeDragging] = useState(false);
+    const [externalPlugins, setExternalPlugins] = useState<CanvasExternalPluginDescriptor[]>([]);
+    const [externalPluginDefinitions, setExternalPluginDefinitions] = useState<CanvasExternalNodeDefinition[]>([]);
+    const [externalPluginSettingsId, setExternalPluginSettingsId] = useState<string | null>(null);
+    const [externalPluginsLoaded, setExternalPluginsLoaded] = useState(false);
+    const [externalWorkflowsReady, setExternalWorkflowsReady] = useState(false);
+    const [externalRunningNodeIds, setExternalRunningNodeIds] = useState<Set<string>>(new Set());
 
     const nodesRef = useRef(nodes);
     const connectionsRef = useRef(connections);
@@ -336,6 +389,66 @@ function InfiniteCanvasPage() {
     const agentCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const pendingConnectionCreateRef = useRef(pendingConnectionCreate);
     const generationRequestsRef = useRef(new Map<string, CanvasGenerationRequest>());
+    const externalRunningNodeIdsRef = useRef(new Set<string>());
+
+    const refreshExternalPlugins = useCallback(async () => {
+        try {
+            const loaded = await loadCanvasExternalPlugins();
+            setExternalPlugins(loaded.plugins);
+            setExternalPluginDefinitions(loaded.definitions);
+        } finally {
+            setExternalPluginsLoaded(true);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (!projectLoaded) return;
+        void refreshExternalPlugins();
+    }, [projectLoaded, refreshExternalPlugins]);
+
+    useEffect(() => {
+        setExternalWorkflowsReady(false);
+        setExternalPluginsLoaded(false);
+    }, [projectId]);
+
+    useEffect(() => {
+        if (!projectLoaded || !externalPluginsLoaded || externalWorkflowsReady) return;
+        let cancelled = false;
+        void loadCanvasExternalPluginWorkflows(projectId, externalPlugins)
+            .then((workflows) => {
+                if (cancelled) return;
+                const existingIds = new Set(nodesRef.current.map((node) => node.id));
+                const restoredNodes = workflows.flatMap((workflow) => workflow.canvasNodes || []).filter((node) => !existingIds.has(node.id));
+                restoredNodes.forEach((node) => existingIds.add(node.id));
+                const existingConnectionIds = new Set(connectionsRef.current.map((connection) => connection.id));
+                const restoredConnections = workflows
+                    .flatMap((workflow) => workflow.connections || [])
+                    .filter((connection) => !existingConnectionIds.has(connection.id) && existingIds.has(connection.fromNodeId) && existingIds.has(connection.toNodeId));
+                if (restoredNodes.length) setNodes((previous) => [...previous, ...restoredNodes]);
+                if (restoredConnections.length) setConnections((previous) => [...previous, ...restoredConnections]);
+            })
+            .finally(() => {
+                if (!cancelled) setExternalWorkflowsReady(true);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [externalPlugins, externalPluginsLoaded, externalWorkflowsReady, projectId, projectLoaded]);
+
+    useEffect(() => {
+        if (!projectLoaded || !externalWorkflowsReady || !externalPlugins.some((plugin) => plugin.healthy)) return;
+        if (externalWorkflowSaveTimerRef.current) clearTimeout(externalWorkflowSaveTimerRef.current);
+        externalWorkflowSaveTimerRef.current = setTimeout(() => {
+            externalWorkflowSaveTimerRef.current = null;
+            void saveCanvasExternalPluginWorkflows(projectId, currentProject?.title || "未命名画布", externalPlugins, nodesRef.current, connectionsRef.current).catch(() => {});
+        }, 600);
+        return () => {
+            if (externalWorkflowSaveTimerRef.current) {
+                clearTimeout(externalWorkflowSaveTimerRef.current);
+                externalWorkflowSaveTimerRef.current = null;
+            }
+        };
+    }, [connections, currentProject?.title, externalPlugins, externalWorkflowsReady, nodes, projectId, projectLoaded]);
 
     const createHistoryEntry = useCallback(
         (): CanvasHistoryEntry => ({
@@ -617,6 +730,24 @@ function InfiniteCanvasPage() {
         [effectiveConfig.imageModel, effectiveConfig.imageResolution, effectiveConfig.model, effectiveConfig.size, message, setConnecting],
     );
 
+    const createConnectedCustomNode = useCallback(
+        (kind: LeoLabCustomNodeKind, pending: PendingConnectionCreate) => {
+            const newNode = createLeoLabCustomNode(kind, pending.position);
+            const connection = normalizeConnection(pending.connection.nodeId, newNode.id, [...nodesRef.current, newNode], pending.connection.handleType);
+            if (!connection) {
+                message.warning("配置节点之间不能连接");
+                return;
+            }
+            setNodes((prev) => [...prev, newNode]);
+            setConnections((prev) => [...prev, { id: nanoid(), ...connection }]);
+            setSelectedNodeIds(new Set([newNode.id]));
+            setSelectedConnectionId(null);
+            setPendingConnectionCreate(null);
+            setConnecting(null);
+        },
+        [message, setConnecting],
+    );
+
     const cancelPendingConnectionCreate = useCallback(() => {
         setPendingConnectionCreate(null);
         setConnecting(null);
@@ -809,6 +940,143 @@ function InfiniteCanvasPage() {
         [effectiveConfig.imageModel, effectiveConfig.imageResolution, effectiveConfig.model, effectiveConfig.size, getCanvasCenter],
     );
 
+    const createCustomNode = useCallback(
+        (kind: LeoLabCustomNodeKind, position?: Position) => {
+            const targetPosition = position || getCanvasCenter();
+            const newNode = createLeoLabCustomNode(kind, targetPosition);
+
+            setNodes((prev) => [...prev, newNode]);
+            setSelectedNodeIds(new Set([newNode.id]));
+            setSelectedConnectionId(null);
+            setDialogNodeId(null);
+        },
+        [getCanvasCenter],
+    );
+
+    const createExternalPluginNode = useCallback(
+        (definition: CanvasExternalNodeDefinition, position?: Position) => {
+            const targetPosition = position || getCanvasCenter();
+            const newNode = createCanvasExternalPluginNode(definition, targetPosition);
+            setNodes((previous) => [...previous, newNode]);
+            setSelectedNodeIds(new Set([newNode.id]));
+            setSelectedConnectionId(null);
+            setDialogNodeId(null);
+        },
+        [getCanvasCenter],
+    );
+
+    const toggleExternalPlugin = useCallback(
+        async (pluginId: string, enabled: boolean) => {
+            const bridge = window.leolabCanvasPluginBridge;
+            if (!bridge?.setFeatureEnabled) return;
+            try {
+                await bridge.setFeatureEnabled(pluginId, enabled);
+                await refreshExternalPlugins();
+                message.success(enabled ? "已启用工作流插件" : "已关闭工作流插件，现有节点数据保持不变");
+            } catch (error) {
+                message.error(error instanceof Error ? error.message : "插件状态更新失败");
+            }
+        },
+        [message, refreshExternalPlugins],
+    );
+
+    const patchExternalPluginNode = useCallback((nodeId: string, patch: Partial<CanvasExternalPluginNodeSnapshot>) => {
+        setNodes((previous) =>
+            previous.map((node) =>
+                node.id === nodeId && node.metadata?.externalPlugin
+                    ? { ...node, metadata: { ...node.metadata, externalPlugin: { ...node.metadata.externalPlugin, ...patch } } }
+                    : node,
+            ),
+        );
+    }, []);
+
+    const runExternalPluginNode = useCallback(
+        async (nodeId: string) => {
+            const node = nodesRef.current.find((item) => item.id === nodeId);
+            const snapshot = node?.metadata?.externalPlugin;
+            if (!node || !snapshot || externalRunningNodeIdsRef.current.has(nodeId)) return false;
+            const upstreamOutputs = connectionsRef.current
+                .filter((connection) => connection.toNodeId === nodeId)
+                .map((connection) => externalInputFromNode(nodesRef.current.find((item) => item.id === connection.fromNodeId)))
+                .filter((value) => value != null);
+            const ownInput = snapshot.nodeInput;
+            const input = upstreamOutputs.length
+                ? ownInput == null || ownInput === ""
+                    ? upstreamOutputs.length === 1
+                        ? upstreamOutputs[0]
+                        : { upstream: upstreamOutputs }
+                    : { input: ownInput, upstream: upstreamOutputs }
+                : ownInput;
+            externalRunningNodeIdsRef.current.add(nodeId);
+            setExternalRunningNodeIds(new Set(externalRunningNodeIdsRef.current));
+            patchExternalPluginNode(nodeId, { status: "running", nodeInput: input, errorMessage: undefined });
+            try {
+                const result = await executeCanvasExternalPluginNode({ ...node, metadata: { ...node.metadata, externalPlugin: { ...snapshot, nodeInput: input } } }, projectId);
+                if (result.status === "success") {
+                    const task = extractExternalVideoTask(result.output);
+                    patchExternalPluginNode(nodeId, {
+                        status: task ? taskStatusToNodeStatus(task.status) : "success",
+                        runId: result.runId,
+                        nodeOutput: result.output,
+                        taskRunId: task?.id,
+                        taskId: task?.taskId,
+                        taskStatus: task?.status,
+                        taskProgress: Number(task?.progress || 0),
+                        errorMessage: task?.lastError || undefined,
+                    });
+                    return task ? task.status === "completed" : true;
+                }
+                patchExternalPluginNode(nodeId, { status: "failed", runId: result.runId, errorMessage: result.error?.message || "插件节点执行失败" });
+                return false;
+            } catch (error) {
+                patchExternalPluginNode(nodeId, { status: "failed", errorMessage: error instanceof Error ? error.message : "插件节点执行失败" });
+                return false;
+            } finally {
+                externalRunningNodeIdsRef.current.delete(nodeId);
+                setExternalRunningNodeIds(new Set(externalRunningNodeIdsRef.current));
+            }
+        },
+        [patchExternalPluginNode, projectId],
+    );
+
+    const runExternalPluginDownstream = useCallback(
+        async (nodeId: string) => {
+            const ordered = collectExternalDownstreamNodeIds(nodeId, nodesRef.current, connectionsRef.current);
+            for (const currentId of ordered) {
+                const completed = await runExternalPluginNode(currentId);
+                if (!completed) break;
+            }
+        },
+        [runExternalPluginNode],
+    );
+
+    const handleExternalTaskAction = useCallback(
+        async (nodeId: string, action: "poll" | "pause" | "resume" | "retry" | "cancel") => {
+            const node = nodesRef.current.find((item) => item.id === nodeId);
+            const snapshot = node?.metadata?.externalPlugin;
+            if (!snapshot?.taskRunId) return;
+            try {
+                const task = await runCanvasExternalTaskAction(snapshot.pluginId, snapshot.taskRunId, action);
+                const output = replaceExternalVideoTask(snapshot.nodeOutput, task);
+                patchExternalPluginNode(nodeId, {
+                    status: taskStatusToNodeStatus(task.status),
+                    nodeOutput: output,
+                    taskRunId: task.id,
+                    taskId: task.taskId,
+                    taskStatus: task.status,
+                    taskProgress: Number(task.progress || 0),
+                    errorMessage: task.lastError || undefined,
+                });
+            } catch (error) {
+                patchExternalPluginNode(nodeId, { status: "failed", errorMessage: error instanceof Error ? error.message : "视频任务操作失败" });
+            }
+        },
+        [patchExternalPluginNode],
+    );
+
+    const externalDefinitionByType = useMemo(() => new Map(externalPluginDefinitions.map((definition) => [definition.type, definition])), [externalPluginDefinitions]);
+    const externalPluginSettings = useMemo(() => externalPlugins.find((plugin) => plugin.id === externalPluginSettingsId) || null, [externalPluginSettingsId, externalPlugins]);
+
     const deleteNodes = useCallback(
         (ids: Set<string>) => {
             if (!ids.size) return;
@@ -980,10 +1248,82 @@ function InfiniteCanvasPage() {
         return true;
     }, [getCanvasCenter]);
 
+    const fitViewportToNodes = useCallback(
+        (targetNodes: CanvasNodeData[], options?: { maxScale?: number; padding?: number }) => {
+            const visibleTargets = targetNodes.filter((node) => !isHiddenBatchChild(node, nodesRef.current, collapsingBatchIds));
+            if (!visibleTargets.length) return false;
+
+            const bounds = visibleTargets.reduce(
+                (acc, node) => ({
+                    left: Math.min(acc.left, node.position.x),
+                    top: Math.min(acc.top, node.position.y),
+                    right: Math.max(acc.right, node.position.x + node.width),
+                    bottom: Math.max(acc.bottom, node.position.y + node.height),
+                }),
+                { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity },
+            );
+            const boundsWidth = Math.max(1, bounds.right - bounds.left);
+            const boundsHeight = Math.max(1, bounds.bottom - bounds.top);
+            const padding = options?.padding ?? 96;
+            const availableWidth = Math.max(320, size.width - padding * 2);
+            const availableHeight = Math.max(240, size.height - padding * 2);
+            const nextScale = Math.min(options?.maxScale ?? 1.4, Math.max(0.05, Math.min(availableWidth / boundsWidth, availableHeight / boundsHeight)));
+            const centerX = (bounds.left + bounds.right) / 2;
+            const centerY = (bounds.top + bounds.bottom) / 2;
+
+            setViewport({
+                x: size.width / 2 - centerX * nextScale,
+                y: size.height / 2 - centerY * nextScale,
+                k: nextScale,
+            });
+            setContextMenu(null);
+            return true;
+        },
+        [collapsingBatchIds, size.height, size.width],
+    );
+
+    const fitAllNodes = useCallback(() => {
+        if (!fitViewportToNodes(nodesRef.current, { maxScale: 1.15, padding: 120 })) {
+            setViewport({ x: size.width / 2, y: size.height / 2, k: 1 });
+            setContextMenu(null);
+        }
+    }, [fitViewportToNodes, size.height, size.width]);
+
     const resetViewport = useCallback(() => {
         setViewport({ x: size.width / 2, y: size.height / 2, k: 1 });
         setContextMenu(null);
     }, [size.height, size.width]);
+
+    const focusSelectedNodes = useCallback(() => {
+        const selectedIds = selectedNodeIdsRef.current;
+        if (!selectedIds.size) return false;
+        return fitViewportToNodes(nodesRef.current.filter((node) => selectedIds.has(node.id)), { maxScale: 1.6, padding: 140 });
+    }, [fitViewportToNodes]);
+
+    const alignSelectedNodesVertically = useCallback(() => {
+        const selectedIds = selectedNodeIdsRef.current;
+        const selectedNodes = nodesRef.current.filter((node) => selectedIds.has(node.id) && !isHiddenBatchChild(node, nodesRef.current, collapsingBatchIds));
+        if (selectedNodes.length < 2) return false;
+        const centerX = selectedNodes.reduce((sum, node) => sum + node.position.x + node.width / 2, 0) / selectedNodes.length;
+        const sortedNodes = selectedNodes.slice().sort((left, right) => left.position.y - right.position.y || left.position.x - right.position.x);
+        const firstNode = sortedNodes[0];
+        const gap = 24;
+        const positions = new Map<string, { x: number; y: number }>();
+        let nextY = firstNode.position.y;
+        sortedNodes.forEach((node) => {
+            positions.set(node.id, { x: centerX - node.width / 2, y: nextY });
+            nextY += node.height + gap;
+        });
+
+        setNodes((prev) =>
+            prev.map((node) =>
+                positions.has(node.id) ? { ...node, position: positions.get(node.id)! } : node,
+            ),
+        );
+        setSelectedConnectionId(null);
+        setContextMenu(null);
+        return true;
+    }, [collapsingBatchIds]);
 
     const setZoomScale = useCallback(
         (scale: number) => {
@@ -1381,6 +1721,26 @@ function InfiniteCanvasPage() {
             const key = event.key.toLowerCase();
             const isModifierShortcut = event.metaKey || event.ctrlKey;
 
+            if (!isModifierShortcut && !event.altKey && key === "h") {
+                event.preventDefault();
+                fitAllNodes();
+                return;
+            }
+
+            if (!isModifierShortcut && !event.altKey && key === "f") {
+                if (focusSelectedNodes()) {
+                    event.preventDefault();
+                    return;
+                }
+            }
+
+            if (!isModifierShortcut && !event.altKey && key === "l") {
+                if (alignSelectedNodesVertically()) {
+                    event.preventDefault();
+                    return;
+                }
+            }
+
             if (isModifierShortcut && !event.altKey && key === "z") {
                 event.preventDefault();
                 if (event.shiftKey) redoCanvas();
@@ -1442,7 +1802,7 @@ function InfiniteCanvasPage() {
 
         window.addEventListener("keydown", handleKeyDown);
         return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [copySelectedNodes, deleteConnection, deleteNodes, pasteCopiedNodes, pasteSystemClipboard, redoCanvas, selectedConnectionId, setConnecting, undoCanvas]);
+    }, [alignSelectedNodesVertically, copySelectedNodes, deleteConnection, deleteNodes, fitAllNodes, focusSelectedNodes, pasteCopiedNodes, pasteSystemClipboard, redoCanvas, selectedConnectionId, setConnecting, undoCanvas]);
 
     const handleConnectStart = useCallback(
         (event: ReactMouseEvent, nodeId: string, handleType: "source" | "target") => {
@@ -2019,9 +2379,11 @@ function InfiniteCanvasPage() {
             setRunningNodeId(nodeId);
             const runController = startGenerationRequest(nodeId, nodeId, nodeId);
             const sourceTextContent = sourceNode?.type === CanvasNodeType.Text ? sourceNode.metadata?.content?.trim() || "" : "";
-            const editingTextNode = mode === "text" && Boolean(sourceTextContent);
+            const isAssetAllocationNode = sourceNode?.metadata?.customNodeKind === "asset_allocation";
+            const editingTextNode = mode === "text" && Boolean(sourceTextContent) && !isAssetAllocationNode;
+            const nodePrompt = isAssetAllocationNode ? buildLeoLabAssetAllocationPrompt(sourceNode?.metadata?.assetAllocationKinds) : prompt;
             const generationContext = await hydrateNodeGenerationContext(
-                buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? `请根据要求修改以下文本。\n\n原文：\n${sourceTextContent}\n\n修改要求：\n${prompt}` : prompt),
+                buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? `请根据要求修改以下文本。\n\n原文：\n${sourceTextContent}\n\n修改要求：\n${nodePrompt}` : nodePrompt),
             );
             const effectivePrompt = generationContext.prompt.trim();
             if (runController.signal.aborted) {
@@ -2030,7 +2392,7 @@ function InfiniteCanvasPage() {
                 return;
             }
             const markSourceStatus = sourceNode?.type !== CanvasNodeType.Image && !editingTextNode;
-            const statusPrompt = sourceNode?.type === CanvasNodeType.Config ? effectivePrompt : prompt;
+            const statusPrompt = sourceNode?.type === CanvasNodeType.Config ? effectivePrompt : nodePrompt;
             if (!effectivePrompt && (mode === "text" || mode === "audio")) {
                 finishGenerationRequest(nodeId, runController);
                 setRunningNodeId(null);
@@ -2336,6 +2698,107 @@ function InfiniteCanvasPage() {
                     } finally {
                         finishGenerationRequest(audioId, controller);
                     }
+                    return;
+                }
+
+                if (mode === "text" && isAssetAllocationNode) {
+                    let localStreamed = "";
+                    const result = useLeoLabBridge
+                        ? await requestLeoLabNodeText({
+                              canvasId: projectId,
+                              nodeId,
+                              targetNodeId: nodeId,
+                              sourceNodeId: nodeId,
+                              prompt: effectivePrompt,
+                              config: generationConfig,
+                              context: generationContext,
+                              nodes: nodesRef.current,
+                              connections: connectionsRef.current,
+                              metadata: { customNodeKind: "asset_allocation", assetAllocationKinds: normalizeAssetAllocationKinds(sourceNode?.metadata?.assetAllocationKinds) },
+                              signal: runController.signal,
+                          })
+                        : await requestImageQuestion(
+                              generationConfig,
+                              buildNodeResponseMessages({ ...generationContext, prompt: effectivePrompt }),
+                              (text) => {
+                                  localStreamed = text;
+                              },
+                              { signal: runController.signal },
+                          ).then((answer) => ({ queued: false as const, content: answer || localStreamed }));
+
+                    if (runController.signal.aborted) return;
+                    if (result.queued) {
+                        setNodes((prev) =>
+                            prev.map((node) =>
+                                node.id === nodeId
+                                    ? {
+                                          ...node,
+                                          metadata: {
+                                              ...node.metadata,
+                                              prompt: effectivePrompt,
+                                              status: NODE_STATUS_LOADING,
+                                              errorDetails: result.message,
+                                              leoLabTaskId: result.taskId,
+                                              leoLabTaskStatus: "queued",
+                                          },
+                                      }
+                                    : node,
+                            ),
+                        );
+                        message.info(result.message);
+                        return;
+                    }
+
+                    const allocationBlocks = parseLeoLabAssetAllocationBlocks(result.content, sourceNode?.metadata?.assetAllocationKinds);
+                    if (!allocationBlocks.length) {
+                        const parseError = "\u6ca1\u6709\u89e3\u6790\u5230\u5df2\u52fe\u9009\u7684\u89d2\u8272/\u573a\u666f/\u9053\u5177\u7ed3\u679c\uff0c\u8bf7\u91cd\u65b0\u751f\u6210\u3002";
+                        setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, prompt: effectivePrompt, status: NODE_STATUS_ERROR, errorDetails: parseError } } : node)));
+                        message.error(parseError);
+                        return;
+                    }
+
+                    const textConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Text];
+                    const parentPosition = sourceNode?.position || { x: 0, y: 0 };
+                    const parentWidth = sourceNode?.width || NODE_DEFAULT_SIZE[CanvasNodeType.Config].width;
+                    const parentHeight = sourceNode?.height || NODE_DEFAULT_SIZE[CanvasNodeType.Config].height;
+                    const gapX = 36;
+                    const gapY = 28;
+                    const columns = allocationBlocks.length >= 8 ? 3 : allocationBlocks.length >= 4 ? 2 : 1;
+                    const rows = Math.ceil(allocationBlocks.length / columns);
+                    const startX = parentPosition.x + parentWidth + 96;
+                    const startY = parentPosition.y + parentHeight / 2 - (rows * textConfig.height + (rows - 1) * gapY) / 2;
+                    const childNodes: CanvasNodeData[] = allocationBlocks.map((block, index) => {
+                        const column = index % columns;
+                        const row = Math.floor(index / columns);
+                        return {
+                            id: nanoid(),
+                            type: CanvasNodeType.Text,
+                            title: `${LEOLAB_ASSET_LABELS[block.kind]}\uff1a${block.title}`.slice(0, 48),
+                            position: {
+                                x: startX + column * (textConfig.width + gapX),
+                                y: startY + row * (textConfig.height + gapY),
+                            },
+                            width: textConfig.width,
+                            height: textConfig.height,
+                            metadata: {
+                                content: block.content,
+                                prompt: block.content,
+                                status: NODE_STATUS_SUCCESS,
+                                fontSize: 13,
+                            },
+                        };
+                    });
+                    const childIds = childNodes.map((node) => node.id);
+                    pendingChildIds = childIds;
+                    setNodes((prev) => [
+                        ...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, prompt: effectivePrompt, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)),
+                        ...childNodes,
+                    ]);
+                    setConnections((prev) => [...prev, ...childIds.map((childId) => ({ id: nanoid(), fromNodeId: nodeId, toNodeId: childId }))]);
+                    setSelectedNodeIds(new Set(childIds));
+                    setSelectedConnectionId(null);
+                    setDialogNodeId(childIds[0] || null);
+                    message.success(`\u5df2\u5206\u914d ${childNodes.length} \u4e2a\u8d44\u4ea7\u6587\u672c\u8282\u70b9`);
                     return;
                 }
 
@@ -2732,6 +3195,14 @@ function InfiniteCanvasPage() {
         }, CANVAS_AGENT_PANEL_MOTION_MS);
     };
 
+    const returnToLeoLab = useCallback(() => {
+        if (typeof window !== "undefined" && typeof window.leolabCanvasBridge?.returnHome === "function") {
+            void window.leolabCanvasBridge.returnHome();
+            return;
+        }
+        navigate("/");
+    }, [navigate]);
+
     if (!projectLoaded) return <CanvasRefreshShell />;
 
     return (
@@ -2747,16 +3218,13 @@ function InfiniteCanvasPage() {
                     onCancelTitleEditing={() => setTitleEditing(false)}
                     canUndo={historyState.canUndo}
                     canRedo={historyState.canRedo}
-                    onHome={() => navigate("/")}
+                    onHome={returnToLeoLab}
                     onProjects={() => navigate("/canvas")}
                     onCreateProject={createAndOpenProject}
                     onDeleteProject={deleteCurrentProject}
                     onImportImage={() => handleUploadRequest()}
                     onUndo={undoCanvas}
                     onRedo={redoCanvas}
-                    agentOpen={assistantOpen}
-                    compactAgentStatus={{ connected: localAgentConnected, enabled: localAgentEnabled, activity: localAgentActivity }}
-                    onToggleAgent={() => (assistantOpen ? closeAgent() : openAgent())}
                 />
 
                 <InfiniteCanvas
@@ -2829,7 +3297,7 @@ function InfiniteCanvasPage() {
                             resourceLabel={resourceReferenceByNodeId.get(node.id)}
                             mentionReferences={mentionReferencesByNodeId.get(node.id) || []}
                             renderPanel={(panelNode) =>
-                                panelNode.type === CanvasNodeType.Config ? (
+                                panelNode.metadata?.externalPlugin ? null : panelNode.type === CanvasNodeType.Config ? (
                                     <CanvasConfigComposer
                                         value={panelNode.metadata?.composerContent ?? panelNode.metadata?.prompt ?? ""}
                                         inputs={configInputsById.get(panelNode.id) || []}
@@ -2852,20 +3320,32 @@ function InfiniteCanvasPage() {
                                     />
                                 )
                             }
-                            renderNodeContent={(contentNode) => (
-                                <CanvasConfigNodePanel
-                                    node={contentNode}
-                                    isRunning={runningNodeId === contentNode.id}
-                                    inputSummary={getInputSummary(configInputsById.get(contentNode.id) || [])}
-                                    onConfigChange={handleConfigNodeChange}
-                                    onComposerToggle={() => setDialogNodeId((current) => (current === contentNode.id ? null : contentNode.id))}
-                                    onStop={confirmStopGeneration}
-                                    onGenerate={(nodeId) => {
-                                        const target = nodesRef.current.find((item) => item.id === nodeId);
-                                        void handleGenerateNode(nodeId, target?.metadata?.generationMode || "image", target?.metadata?.composerContent ?? target?.metadata?.prompt ?? "");
-                                    }}
-                                />
-                            )}
+                            renderNodeContent={(contentNode) =>
+                                contentNode.metadata?.externalPlugin ? (
+                                    <CanvasExternalPluginNode
+                                        node={contentNode}
+                                        definition={externalDefinitionByType.get(contentNode.metadata.externalPlugin.nodeType)}
+                                        running={externalRunningNodeIds.has(contentNode.id)}
+                                        onChange={(patch) => patchExternalPluginNode(contentNode.id, patch)}
+                                        onRun={() => void runExternalPluginNode(contentNode.id)}
+                                        onRunDownstream={() => void runExternalPluginDownstream(contentNode.id)}
+                                        onTaskAction={(action) => void handleExternalTaskAction(contentNode.id, action)}
+                                    />
+                                ) : (
+                                    <CanvasConfigNodePanel
+                                        node={contentNode}
+                                        isRunning={runningNodeId === contentNode.id}
+                                        inputSummary={getInputSummary(configInputsById.get(contentNode.id) || [])}
+                                        onConfigChange={handleConfigNodeChange}
+                                        onComposerToggle={() => setDialogNodeId((current) => (current === contentNode.id ? null : contentNode.id))}
+                                        onStop={confirmStopGeneration}
+                                        onGenerate={(nodeId) => {
+                                            const target = nodesRef.current.find((item) => item.id === nodeId);
+                                            void handleGenerateNode(nodeId, target?.metadata?.generationMode || "image", target?.metadata?.composerContent ?? target?.metadata?.prompt ?? "");
+                                        }}
+                                    />
+                                )
+                            }
                             onMouseDown={handleNodeMouseDown}
                             onHoverStart={(nodeId) => {
                                 if (nodeDraggingRef.current) return;
@@ -2905,7 +3385,7 @@ function InfiniteCanvasPage() {
                             }}
                         />
                     ) : null}
-                    {pendingConnectionCreate ? <ConnectionCreateMenu pending={pendingConnectionCreate} onCreate={(type) => createConnectedNode(type, pendingConnectionCreate)} onClose={cancelPendingConnectionCreate} /> : null}
+                    {pendingConnectionCreate ? <ConnectionCreateMenu pending={pendingConnectionCreate} onCreate={(type) => createConnectedNode(type, pendingConnectionCreate)} onCreateCustom={(kind) => createConnectedCustomNode(kind, pendingConnectionCreate)} onClose={cancelPendingConnectionCreate} /> : null}
                 </InfiniteCanvas>
 
                 <CanvasNodeHoverToolbar
@@ -2945,6 +3425,12 @@ function InfiniteCanvasPage() {
                     onAddVideo={() => createNode(CanvasNodeType.Video)}
                     onAddAudio={() => createNode(CanvasNodeType.Audio)}
                     onAddText={() => createNode(CanvasNodeType.Text)}
+                    onAddCustomNode={createCustomNode}
+                    externalPlugins={externalPlugins}
+                    externalPluginDefinitions={externalPluginDefinitions}
+                    onToggleExternalPlugin={toggleExternalPlugin}
+                    onAddExternalPluginNode={createExternalPluginNode}
+                    onOpenExternalPluginSettings={setExternalPluginSettingsId}
                     onAddConfig={() => createNode(CanvasNodeType.Config)}
                     onUndo={undoCanvas}
                     onRedo={redoCanvas}
@@ -2958,6 +3444,8 @@ function InfiniteCanvasPage() {
                         setAssetPickerOpen(true);
                     }}
                 />
+
+                <CanvasPluginSettingsDialog plugin={externalPluginSettings} onClose={() => setExternalPluginSettingsId(null)} />
 
                 {isMiniMapOpen ? <Minimap nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={setViewport} /> : null}
 
@@ -3079,9 +3567,6 @@ function CanvasTopBar({
     onImportImage,
     onUndo,
     onRedo,
-    agentOpen,
-    compactAgentStatus,
-    onToggleAgent,
 }: {
     title: string;
     titleDraft: string;
@@ -3099,9 +3584,6 @@ function CanvasTopBar({
     onImportImage: () => void;
     onUndo: () => void;
     onRedo: () => void;
-    agentOpen: boolean;
-    compactAgentStatus: { connected: boolean; enabled: boolean; activity: string };
-    onToggleAgent: () => void;
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
     const theme = canvasThemes[colorTheme];
@@ -3169,7 +3651,6 @@ function CanvasTopBar({
                             </button>
                         )}
                     </div>
-                    <CompactAgentStatus status={compactAgentStatus} onClick={onToggleAgent} />
                 </div>
 
                 <div className="pointer-events-auto flex items-center gap-1.5">
@@ -3181,11 +3662,12 @@ function CanvasTopBar({
                     <Button
                         type="text"
                         className="!h-10 !rounded-xl !px-3 !font-medium"
-                        style={{ background: agentOpen ? theme.toolbar.activeBg : theme.toolbar.panel, color: theme.node.text, boxShadow: "0 10px 30px rgba(28,25,23,.10)" }}
-                        icon={<Bot className="size-4" />}
-                        onClick={onToggleAgent}
+                        style={{ background: theme.toolbar.panel, color: theme.node.text, boxShadow: "0 10px 30px rgba(28,25,23,.10)" }}
+                        icon={<ArrowLeft className="size-4" />}
+                        onClick={onHome}
+                        title="返回 LeoLab 主界面"
                     >
-                        Agent
+                        返回 LeoLab
                     </Button>
                 </div>
             </div>
@@ -3194,6 +3676,9 @@ function CanvasTopBar({
                     <Shortcut keys={["拖动画布"]} value="平移视图" />
                     <Shortcut keys={["滚轮"]} value="缩放画布" />
                     <Shortcut keys={["缩放滑杆"]} value="精确调整缩放" />
+                    <Shortcut keys={["H"]} value="适配全部节点" />
+                    <Shortcut keys={["F"]} value="聚焦选中节点" />
+                    <Shortcut keys={["L"]} value="竖向对齐并均匀分布选中节点" />
                     <Shortcut keys={["Ctrl / Cmd", "拖动"]} value="框选多个节点" />
                     <Shortcut keys={["Shift / Ctrl / Cmd", "点击"]} value="追加选择节点" />
                     <Shortcut keys={["Ctrl / Cmd", "A"]} value="全选节点" />
@@ -3216,25 +3701,6 @@ function MenuLabel({ text, shortcut }: { text: string; shortcut: string }) {
             <span>{text}</span>
             <span className="text-xs opacity-45">{shortcut}</span>
         </span>
-    );
-}
-
-function CompactAgentStatus({ status, onClick }: { status: { connected: boolean; enabled: boolean; activity: string }; onClick: () => void }) {
-    const colorTheme = useThemeStore((state) => state.theme);
-    const theme = canvasThemes[colorTheme];
-    const label = status.connected ? "Codex 已连接" : status.enabled ? `Codex ${status.activity || "连接中"}` : "Codex 未连接";
-    const dotColor = status.connected ? "#22c55e" : status.enabled ? "#f59e0b" : theme.node.muted;
-    return (
-        <button
-            type="button"
-            className="flex h-8 items-center gap-1.5 text-xs transition hover:opacity-75"
-            style={{ color: status.connected ? "#16a34a" : status.enabled ? "#d97706" : theme.node.muted }}
-            onClick={onClick}
-            title="打开本地 Codex 面板"
-        >
-            <span className="size-2 rounded-full" style={{ background: dotColor }} />
-            <span className="max-w-[140px] truncate">{label}</span>
-        </button>
     );
 }
 
@@ -3457,6 +3923,109 @@ async function hydrateAssistantImages(sessions: CanvasAssistantSession[]) {
     );
 }
 
+function parseLeoLabAssetAllocationBlocks(content: string, selectedValue: unknown): LeoLabAssetAllocationBlock[] {
+    const allowedKinds = new Set(normalizeAssetAllocationKinds(selectedValue));
+    const blocks: LeoLabAssetAllocationBlock[] = [];
+    const counts: Record<LeoLabAssetAllocationKind, number> = { character: 0, scene: 0, prop: 0 };
+    let current: { kind: LeoLabAssetAllocationKind; title: string; lines: string[] } | null = null;
+
+    const pushCurrent = () => {
+        if (!current || !allowedKinds.has(current.kind)) return;
+        const rawContent = current.lines.join("\n").trim();
+        if (!rawContent) return;
+        counts[current.kind] += 1;
+        const title = cleanAssetTitle(current.title) || inferAssetTitle(current.kind, rawContent) || `${LEOLAB_ASSET_LABELS[current.kind]}${counts[current.kind]}`;
+        blocks.push({
+            kind: current.kind,
+            title,
+            content: rawContent,
+        });
+    };
+
+    content
+        .replace(/\r\n/g, "\n")
+        .split("\n")
+        .forEach((line) => {
+            const heading = parseLeoLabAssetHeading(line);
+            if (heading) {
+                pushCurrent();
+                current = allowedKinds.has(heading.kind) ? { kind: heading.kind, title: heading.title, lines: [line.trim()] } : null;
+                return;
+            }
+            if (current) current.lines.push(line);
+        });
+    pushCurrent();
+    return blocks;
+}
+
+function parseLeoLabAssetHeading(line: string): { kind: LeoLabAssetAllocationKind; title: string } | null {
+    const clean = stripAssetLinePrefix(line);
+    if (!clean) return null;
+    const withTitle = clean.match(/^((?:\u89d2\u8272|\u4eba\u7269|\u573a\u666f|\u5730\u70b9|\u9053\u5177|\u7269\u54c1)|character|scene|prop)\s*(?:\d+|[\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u96f6\u3007\u4e24]+)?\s*[:\uff1a]\s*(.+)$/i);
+    if (withTitle) {
+        const kind = kindFromAssetLabel(withTitle[1]);
+        return kind ? { kind, title: cleanAssetTitle(withTitle[2]) } : null;
+    }
+    const spacedTitle = clean.match(/^((?:\u89d2\u8272|\u4eba\u7269|\u573a\u666f|\u5730\u70b9|\u9053\u5177|\u7269\u54c1)|character|scene|prop)\s+(?:\d+|[\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u96f6\u3007\u4e24]+)?\s*(.+)$/i);
+    if (spacedTitle) {
+        const kind = kindFromAssetLabel(spacedTitle[1]);
+        return kind ? { kind, title: cleanAssetTitle(spacedTitle[2]) } : null;
+    }
+    const noTitle = clean.match(/^((?:\u89d2\u8272|\u4eba\u7269|\u573a\u666f|\u5730\u70b9|\u9053\u5177|\u7269\u54c1)|character|scene|prop)\s*(?:\d+|[\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u96f6\u3007\u4e24]+)?$/i);
+    if (noTitle) {
+        const kind = kindFromAssetLabel(noTitle[1]);
+        return kind ? { kind, title: "" } : null;
+    }
+    return null;
+}
+
+function kindFromAssetLabel(label: string): LeoLabAssetAllocationKind | null {
+    const value = label.toLowerCase();
+    if (value.includes("character") || label.includes("\u89d2\u8272") || label.includes("\u4eba\u7269")) return "character";
+    if (value.includes("scene") || label.includes("\u573a\u666f") || label.includes("\u5730\u70b9")) return "scene";
+    if (value.includes("prop") || label.includes("\u9053\u5177") || label.includes("\u7269\u54c1")) return "prop";
+    return null;
+}
+
+function stripAssetLinePrefix(line: string) {
+    return line
+        .trim()
+        .replace(/^#{1,6}\s*/, "")
+        .replace(/^[-*>\s]+/, "")
+        .replace(/^\d+[\).\u3001]\s*/, "")
+        .replace(/\*\*/g, "")
+        .trim();
+}
+
+function cleanAssetTitle(value: string | undefined) {
+    const title = String(value || "")
+        .replace(/\*\*/g, "")
+        .replace(/[({\uff08]\s*\u7b2c?\s*\d+\s*\u96c6\s*[)}\uff09]/g, "")
+        .split(/[\n,\uff0c\u3002;\uff1b\u3001]/)[0]
+        .replace(/^[\s"'`]+|[\s"'`]+$/g, "")
+        .trim();
+    if (!title || /^(?:\u540d\u79f0|\u540d\u5b57|name)$/i.test(title)) return "";
+    if (/^(?:\u89d2\u8272|\u4eba\u7269|\u573a\u666f|\u5730\u70b9|\u9053\u5177|\u7269\u54c1)$/i.test(title)) return "";
+    return title;
+}
+
+function inferAssetTitle(kind: LeoLabAssetAllocationKind, content: string) {
+    const fieldPatterns: Record<LeoLabAssetAllocationKind, RegExp[]> = {
+        character: [/^(?:\u89d2\u8272\u540d\u79f0|\u89d2\u8272\u540d|\u4eba\u7269\u540d\u79f0|\u4eba\u7269\u540d|\u59d3\u540d|\u540d\u79f0|\u540d\u5b57)\s*[:\uff1a]\s*(.+)$/i],
+        scene: [/^(?:\u573a\u666f\u540d\u79f0|\u573a\u666f\u540d|\u5730\u70b9\u540d\u79f0|\u5730\u70b9|\u540d\u79f0|\u540d\u5b57)\s*[:\uff1a]\s*(.+)$/i],
+        prop: [/^(?:\u9053\u5177\u540d\u79f0|\u9053\u5177\u540d|\u7269\u54c1\u540d\u79f0|\u7269\u54c1\u540d|\u540d\u79f0|\u540d\u5b57)\s*[:\uff1a]\s*(.+)$/i],
+    };
+    for (const line of content.split("\n")) {
+        const clean = stripAssetLinePrefix(line);
+        for (const pattern of fieldPatterns[kind]) {
+            const match = clean.match(pattern);
+            const title = cleanAssetTitle(match?.[1]);
+            if (title) return title;
+        }
+    }
+    return "";
+}
+
 function getGenerationCount(count: string) {
     return Math.max(1, Math.min(15, Math.floor(Math.abs(Number(count)) || 1)));
 }
@@ -3480,7 +4049,8 @@ function normalizeConnection(firstNodeId: string, secondNodeId: string, nodes: C
     const first = nodes.find((node) => node.id === firstNodeId);
     const second = nodes.find((node) => node.id === secondNodeId);
     if (!first || !second || first.id === second.id) return null;
-    if (first.type === CanvasNodeType.Config && second.type === CanvasNodeType.Config) return null;
+    const bothExternalPluginNodes = Boolean(first.metadata?.externalPlugin && second.metadata?.externalPlugin);
+    if (first.type === CanvasNodeType.Config && second.type === CanvasNodeType.Config && !bothExternalPluginNodes) return null;
     if (second.type === CanvasNodeType.Config) return { fromNodeId: first.id, toNodeId: second.id };
     if (first.type === CanvasNodeType.Config && firstHandleType === "target") return { fromNodeId: second.id, toNodeId: first.id };
     if (first.type === CanvasNodeType.Config) return { fromNodeId: first.id, toNodeId: second.id };
@@ -3518,6 +4088,71 @@ function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | undefine
 
 function resetInterruptedGeneration(nodes: CanvasNodeData[]) {
     return nodes.map((node) => (node.metadata?.status === "loading" ? { ...node, metadata: { ...node.metadata, status: "error" as const, errorDetails: "页面刷新后生成已中断，请重新生成。" } } : node));
+}
+
+function externalInputFromNode(node?: CanvasNodeData) {
+    if (!node) return null;
+    if (node.metadata?.externalPlugin?.nodeOutput != null) return node.metadata.externalPlugin.nodeOutput;
+    const content = node.metadata?.content || node.metadata?.prompt;
+    if (!content) return null;
+    if (node.type === CanvasNodeType.Text) return { type: "CanvasText", text: content, title: node.title };
+    if (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) {
+        return { type: "CanvasMedia", mediaType: node.type, title: node.title, remoteUrl: content, nodeId: node.id };
+    }
+    return null;
+}
+
+function collectExternalDownstreamNodeIds(sourceId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    const pluginIds = new Set(nodes.filter((node) => node.metadata?.externalPlugin).map((node) => node.id));
+    if (!pluginIds.has(sourceId)) return [];
+    const reachable = new Set<string>([sourceId]);
+    const queue = [sourceId];
+    while (queue.length) {
+        const current = queue.shift()!;
+        connections
+            .filter((connection) => connection.fromNodeId === current && pluginIds.has(connection.toNodeId))
+            .forEach((connection) => {
+                if (reachable.has(connection.toNodeId)) return;
+                reachable.add(connection.toNodeId);
+                queue.push(connection.toNodeId);
+            });
+    }
+    const incoming = new Map([...reachable].map((id) => [id, 0]));
+    for (const connection of connections) {
+        if (reachable.has(connection.fromNodeId) && reachable.has(connection.toNodeId)) incoming.set(connection.toNodeId, (incoming.get(connection.toNodeId) || 0) + 1);
+    }
+    const ready = [...reachable].filter((id) => (incoming.get(id) || 0) === 0);
+    const ordered: string[] = [];
+    while (ready.length) {
+        const current = ready.shift()!;
+        ordered.push(current);
+        for (const connection of connections.filter((item) => item.fromNodeId === current && reachable.has(item.toNodeId))) {
+            const count = (incoming.get(connection.toNodeId) || 0) - 1;
+            incoming.set(connection.toNodeId, count);
+            if (count === 0) ready.push(connection.toNodeId);
+        }
+    }
+    return ordered.length === reachable.size ? ordered : [sourceId, ...[...reachable].filter((id) => id !== sourceId)];
+}
+
+function extractExternalVideoTask(output: unknown): CanvasExternalVideoTask | null {
+    if (!output || typeof output !== "object") return null;
+    const task = (output as { task?: unknown }).task;
+    if (!task || typeof task !== "object") return null;
+    const candidate = task as Partial<CanvasExternalVideoTask>;
+    return candidate.id && candidate.taskId && candidate.status ? (candidate as CanvasExternalVideoTask) : null;
+}
+
+function replaceExternalVideoTask(output: unknown, task: CanvasExternalVideoTask) {
+    return output && typeof output === "object" ? { ...(output as Record<string, unknown>), task } : { type: "VideoTask", task };
+}
+
+function taskStatusToNodeStatus(status: CanvasExternalVideoTask["status"]): CanvasExternalPluginNodeSnapshot["status"] {
+    if (status === "completed") return "success";
+    if (status === "failed") return "failed";
+    if (status === "paused") return "paused";
+    if (status === "cancelled") return "cancelled";
+    return "running";
 }
 
 function isGenerationCanceled(error: unknown) {

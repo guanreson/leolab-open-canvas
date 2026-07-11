@@ -9,7 +9,8 @@
         "typecheck": "tsc --noEmit",
         "start": "vite preview --host 0.0.0.0 --port 3000",
         "format": "prettier --write .",
-        "format:check": "prettier --check ."
+        "format:check": "prettier --check .",
+        "verify:plugin-ui": "node scripts/verify-plugin-ui.mjs --url http://localhost:4320/"
     },
     "dependencies": {
         "@ant-design/icons": "^6.1.1",
